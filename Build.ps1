@@ -62,10 +62,15 @@ function One($items) {
     if (@($items).Count -ne 1 -or $null -eq $items) { throw 'Unexpected loader method layout.' }
     $items
 }
-function TimeCalls($method, $names) {
+function TimeCalls($method, $names, [switch]$Instance) {
     $il = $method.Body.GetILProcessor()
     $start = Hook Begin LoadProfile
     $stop = Hook End LoadProfile
+    if ($Instance) {
+        $stop = Hook EndInstance LoadProfile
+        $receiver = [VariableDefinition]::new($engine.TypeSystem.Object)
+        $method.Body.Variables.Add($receiver)
+    }
     $ticks = [VariableDefinition]::new($start.ReturnType)
     $method.Body.Variables.Add($ticks)
     # Keep the original instruction as a branch target when the compiler shares delegates.
@@ -78,10 +83,18 @@ function TimeCalls($method, $names) {
         $op.OpCode = [OpCodes]::Call
         $op.Operand = $start
         $next = $op.Next
+        if ($Instance) {
+            if (!$actual.Operand.HasThis -or $actual.Operand.Parameters.Count) { throw 'Expected a parameterless instance callback' }
+            $op.OpCode = [OpCodes]::Dup
+            $op.Operand = $null
+            $il.InsertBefore($next, $il.Create([OpCodes]::Stloc, $receiver))
+            $il.InsertBefore($next, $il.Create([OpCodes]::Call, $start))
+        }
         $il.InsertBefore($next, $il.Create([OpCodes]::Stloc, $ticks))
         $il.InsertBefore($next, $actual)
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $ticks))
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldstr, ($actual.Operand.DeclaringType.Name + '.' + $actual.Operand.Name)))
+        if ($Instance) { $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $receiver)) }
         $il.InsertBefore($next, $il.Create([OpCodes]::Call, $stop))
     }
 }
@@ -247,8 +260,56 @@ try {
     $il.InsertBefore($first, $il.Create([OpCodes]::Ldc_I4_1))
     $il.InsertBefore($first, $il.Create([OpCodes]::Stfld, $quick))
 
+    # Advance music in bounded batches. Preserve the original exception handler and
+    # art, audio, engine and pending-asset gates. Only trim decorative fade frames.
+    $deferred = One ($main.NestedTypes | Where-Object Name -like '<LoadContent_Deferred>*')
+    $advance = One ($deferred.Methods | Where-Object Name -eq MoveNext)
+    $music = One ($advance.Body.Instructions | Where-Object { $_.Operand -like '*IEnumerator::MoveNext()' })
+    $music.OpCode = [OpCodes]::Call
+    $music.Operand = Hook AdvanceMusic Startup
+    foreach ($field in '_musicLoaded','_artLoaded') {
+        $flag = One ($advance.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stfld' -and $_.Operand.Name -eq $field })
+        Mark $advance $flag.Next ($field.Substring(1) + ' ready')
+    }
+    $complete = One ($splash.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stsfld' -and $_.Operand.Name -eq '_isAsyncLoadComplete' })
+    $next = $complete.Next
+    $counter = One ($main.Fields | Where-Object Name -eq splashCounter)
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldc_I4, 200))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Stfld, $counter))
+
     $mod = $engine.GetType('Terraria.ModLoader.Mod')
     $autoload = One ($mod.Methods | Where-Object Name -eq Autoload)
+    # Move only the optional 80px icon into the first getter call. Use the original
+    # loader's dimensions, error handling and placeholder. Keep bestiary icons eager.
+    $icon = One ($autoload.Body.Instructions | Where-Object { $_.Operand -eq 'icon.png' })
+    $from = $icon.Previous.Previous.Previous.Previous
+    $until = (One ($autoload.Body.Instructions | Where-Object { $_.Operand.Name -eq 'set_ModIcon' })).Next
+    if ($from.OpCode.Code -ne 'Ldarg_0' -or $icon.Previous.OpCode.Code -ne 'Ldloca_S') { throw 'Unexpected icon loader' }
+    $pending = [FieldDefinition]::new('loadMenuIcon', [Mono.Cecil.FieldAttributes]::Private, $engine.TypeSystem.Boolean)
+    $mod.Fields.Add($pending)
+    $getter = One ($mod.Methods | Where-Object Name -eq get_ModIcon)
+    $il = $getter.Body.GetILProcessor()
+    $read = $getter.Body.Instructions[0]
+    $errorText = [VariableDefinition]::new($engine.TypeSystem.String)
+    $getter.Body.Variables.Add($errorText)
+    $il.InsertBefore($read, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($read, $il.Create([OpCodes]::Ldfld, $pending))
+    $il.InsertBefore($read, $il.Create([OpCodes]::Brfalse, $read))
+    $il.InsertBefore($read, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($read, $il.Create([OpCodes]::Ldc_I4_0))
+    $il.InsertBefore($read, $il.Create([OpCodes]::Stfld, $pending))
+    $icon.Previous.Operand = $errorText
+    $body = $autoload.Body.GetILProcessor()
+    $body.InsertBefore($from, $body.Create([OpCodes]::Ldarg_0))
+    $body.InsertBefore($from, $body.Create([OpCodes]::Ldc_I4_1))
+    $body.InsertBefore($from, $body.Create([OpCodes]::Stfld, $pending))
+    while ($from -ne $until) {
+        $move = $from
+        $from = $move.Next
+        $body.Remove($move)
+        $il.InsertBefore($read, $move)
+    }
     $types = One ($autoload.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
     $types.Operand = Hook ContentTypes Loading
     $filter = One ($autoload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldftn' -and $_.Operand.Name -eq '<Autoload>b__140_0' })
@@ -310,6 +371,11 @@ try {
         $il = $phase.Value.Body.GetILProcessor()
         $il.InsertBefore($phase.Value.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook $phase.Key HookLoading)))
     }
+    $il = $load.Body.GetILProcessor()
+    $resize = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*ModContent::ResizeArrays(*' })
+    $il.InsertAfter($resize, $il.Create([OpCodes]::Call, (Hook QueueEffects Loading)))
+    $samples = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*ContentSamples::Initialize()' })
+    $il.InsertBefore($samples, $il.Create([OpCodes]::Call, (Hook ReserveSamples Loading)))
     $wait = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*TaskAwaiter::GetResult()*' })
     Mark $load $wait.Previous 'Content registration complete; waiting for JIT'
     Mark $load $wait.Next 'JIT wait complete'
@@ -436,10 +502,15 @@ try {
         TimeCalls $phase @('AutoloadConfig','PrepareAssets','Autoload','Load','OnModLoad','SetupContent','PostSetupContent','TransferAllAssets')
     }
     TimeCalls (One ($mod.Methods | Where-Object { $_.Name -eq 'AddContent' -and $_.Parameters.Count -eq 1 })) @('Load')
-    TimeCalls (One ($engine.GetType('Terraria.ModLoader.ModType').Methods | Where-Object Name -like '*ILoadable.Load')) @('Load','Register')
+    TimeCalls (One ($engine.GetType('Terraria.ModLoader.ModType').Methods | Where-Object Name -like '*ILoadable.Load')) @('Load','Register') -Instance
+    foreach ($name in 'OnModLoad','PostSetupContent','AddRecipes','PostAddRecipes','PostSetupRecipes','AddRecipeGroups') {
+        TimeCalls (One ($systems.Methods | Where-Object Name -eq $name)) @($name) -Instance
+    }
+    TimeCalls (One ($content.Methods | Where-Object Name -eq SetupRecipes)) @('SetupRecipes','PostSetupRecipes','AddRecipeGroups')
     TimeCalls $load @('ResizeArrays','Initialize','ReloadLanguage','SetupRecipes','SetupBestiary','LoadModContent')
     TimeCalls (One ($main.Methods | Where-Object Name -eq Initialize)) @('Initialize','Initialize_AlmostEverything','ClientInitialize')
     TimeCalls $graphics @('CreateResourcePackList','LoadEarlyContent','PrepareAssets')
+    TimeCalls $splash @('PostContentLoadInitialize','Initialize_AlmostEverything')
     Mark $graphics $graphics.Body.Instructions[0] 'Graphics content initialization started'
     Mark $graphics $graphics.Body.Instructions[-1] 'Graphics content initialization returned'
     $engine.Write("$client\tModLoader.dll", [WriterParameters]@{WriteSymbols=$true})

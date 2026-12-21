@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
@@ -28,6 +29,18 @@ public static class Startup
     public static void EndMenu() { checking = false; workshop = null; }
     public static object Snapshot() => checking ? workshop : null;
     public static void Remember(object result) { if (checking) workshop = result; }
+
+    // The game previously advanced one track per rendered frame. Keep wave bank
+    // preparation on its owning thread and yield after 3 ms or 16 steps.
+    public static bool AdvanceMusic(IEnumerator steps)
+    {
+        long start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < 16; i++) {
+            if (!steps.MoveNext()) return false;
+            if (Stopwatch.GetElapsedTime(start).TotalMilliseconds >= 3) break;
+        }
+        return true;
+    }
 
     public static void BeginDiscovery()
     {

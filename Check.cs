@@ -286,6 +286,29 @@ static class Check
         Console.WriteLine("Verified persistent startup data, damage recovery and pack invalidation");
     }
 
+    static void CheckStartupWork()
+    {
+        var visited = new List<int>();
+        IEnumerator Steps() {
+            for (int i = 0; i < 41; i++) {
+                visited.Add(i);
+                yield return null;
+            }
+        }
+        var music = Steps();
+        int last = 0;
+        while (Startup.AdvanceMusic(music)) {
+            if (visited.Count - last is < 1 or > 16) throw new Exception("Unbounded music preparation");
+            last = visited.Count;
+        }
+        if (!visited.SequenceEqual(Enumerable.Range(0, 41))) throw new Exception("Skipped music tracks");
+        string[] paths = { "AutoloadedEffects/Shaders/Fog.fxc", "Assets/AutoloadedEffects/Filters/Moon.xnb",
+            "Compiler/AutoloadedEffects/Shaders/Fog.fxc", "AutoloadedEffects/Shaders/Fog.fx", "UI/World.xnb" };
+        if (!paths.Where(Loading.IsEffect).SequenceEqual(paths.Take(2))) throw new Exception("Incorrect effect requests");
+        var mod = new TestMod();
+        if (mod.ModIcon != null) throw new Exception("Unloaded mod requested graphics before autoload");
+    }
+
     static void CheckTransfers()
     {
         AssetRepository.SetMainThread();
@@ -494,6 +517,7 @@ static class Check
             CheckArchive();
             CheckDaybreak();
             CheckTransfers();
+            CheckStartupWork();
             await CheckPlans(log);
         }
     }

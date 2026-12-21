@@ -28,6 +28,20 @@ public static class LoadProfile
         phases[label] = (count + 1, sum + ticks);
     }
 
+    public static void EndInstance(long start, string label, object receiver)
+    {
+        var elapsed = Stopwatch.GetElapsedTime(start);
+        if (receiver is ModSystem && label.StartsWith("ModSystem.", StringComparison.Ordinal)) {
+            if (elapsed.TotalMilliseconds >= 1 || Audit)
+                FastLoad.Mark($"System {receiver.GetType().FullName}.{label[10..]}: {elapsed.TotalMilliseconds:F3} ms");
+        }
+        else {
+            End(start, label);
+            if (elapsed.TotalMilliseconds >= 10)
+                FastLoad.Mark($"Slow callback {receiver.GetType().FullName}.{label}: {elapsed.TotalMilliseconds:F1} ms");
+        }
+    }
+
     public static void Callback(Action<Mod> load, Mod mod)
     {
         var measurements = new Dictionary<string, (int Count, long Ticks)>();

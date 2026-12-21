@@ -8,6 +8,8 @@ using System.Runtime.Loader;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
+using Microsoft.Xna.Framework.Graphics;
+using ReLogic.Content;
 using Terraria.Localization;
 using Terraria.ModLoader;
 using Terraria.ModLoader.Core;
@@ -98,6 +100,45 @@ public static class Loading
         if (file == null || changes.Count != 0) return Parse(file, culture);
         if (culture != GameCulture.DefaultCulture) return Forge.Translate(file, culture, Parse);
         return English.GetValue(file, static f => Forge.Translate(f, GameCulture.DefaultCulture, Parse));
+    }
+
+    // This Luminance release requests these compiled effects synchronously in
+    // PostSetupContent. Queue reads after all Load callbacks have installed readers.
+    private static readonly Guid LuminanceBuild = new("bc59d7c8-7225-4673-8112-a2654cdc9f3f");
+
+    public static bool IsEffect(string path) =>
+        (path.EndsWith(".fxc", StringComparison.Ordinal) || path.EndsWith(".xnb", StringComparison.Ordinal)) &&
+        (path.Contains("AutoloadedEffects/Shaders/") || path.Contains("AutoloadedEffects/Filters/")) &&
+        !path.Contains("Compiler/");
+
+    public static void QueueEffects()
+    {
+        if (Terraria.Main.dedServ || !ModLoader.TryGetMod("Luminance", out var luminance) ||
+            luminance.Code.ManifestModule.ModuleVersionId != LuminanceBuild) return;
+        int queued = 0;
+        foreach (var mod in ModLoader.Mods) {
+            if (AssemblyLoadContext.GetLoadContext(mod.Code) is not { } context || !Context.IsInstanceOfType(context)) continue;
+            foreach (var entry in FileOf(context)) {
+                if (!IsEffect(entry.Name)) continue;
+                mod.Assets.Request<Effect>(entry.Name[..^4], AssetRequestMode.AsyncLoad);
+                queued++;
+            }
+        }
+        FastLoad.Mark($"Queued {queued} Luminance effects before content setup");
+    }
+
+    public static void ReserveSamples()
+    {
+        int items = ItemLoader.ItemCount;
+        int npcs = NPCLoader.NPCCount + 65; // Includes vanilla's negative net IDs.
+        Terraria.ID.ContentSamples.ItemsByType.EnsureCapacity(items);
+        Terraria.ID.ContentSamples.ItemNetIdsByPersistentIds.EnsureCapacity(items);
+        Terraria.ID.ContentSamples.ItemPersistentIdsByNetIds.EnsureCapacity(items);
+        Terraria.ID.ContentSamples.ItemCreativeSortingId.EnsureCapacity(items);
+        Terraria.ID.ContentSamples.ProjectilesByType.EnsureCapacity(ProjectileLoader.ProjectileCount);
+        Terraria.ID.ContentSamples.NpcsByNetId.EnsureCapacity(npcs);
+        Terraria.ID.ContentSamples.NpcNetIdsByPersistentIds.EnsureCapacity(npcs);
+        Terraria.ID.ContentSamples.NpcPersistentIdsByNetIds.EnsureCapacity(npcs);
     }
 
     public static void Clear()
