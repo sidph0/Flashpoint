@@ -74,6 +74,7 @@ public static class Forge
             return null;
         });
         if (!offline) {
+            HookPlan.Bind(assembly, file, key);
             var map = new Dictionary<Type, byte>();
             var direct = Generate ? new List<Type>() : null;
             for (int i = 0; i < types.Length; i++) {
@@ -130,6 +131,7 @@ public static class Forge
             using var handle = file.Open();
             using var bytes = new MemoryStream(file.GetModAssembly(), writable: false);
             using var mod = Mono.Cecil.ModuleDefinition.ReadModule(bytes);
+            if (Keys.TryGetValue(file, out var key)) HookPlan.Compile(mod, engine, file, key);
             foreach (var member in mod.GetMemberReferences()) {
                 if (member.DeclaringType.Scope?.Name != "TerrariaHooks" || !member.Name.StartsWith("add_", StringComparison.Ordinal) ||
                     !accessors.TryGetValue(member.FullName, out var target)) continue;
@@ -199,16 +201,18 @@ public static class Forge
             var file = files[context.Name];
             byte[] key = Bind(context);
             var slot = Slot(file) + ".types";
-            if (StartupCache.Current.Read(slot, 16 * 1024 * 1024, key) == null) {
+            if (StartupCache.Current.Read(slot, 16 * 1024 * 1024, key) == null ||
+                !PackIndex.Complete(file, key)) {
                 EnsureCode(context);
                 var asm = Loading.CodeOf(context);
                 Index(context, asm, AssemblyManager.GetLoadableTypes(asm), true);
+                PackIndex.Build(context, file, key);
                 built++;
             } else reused++;
             using (file.Open()) {
                 var cultures = new HashSet<GameCulture> { GameCulture.DefaultCulture };
-                foreach (var entry in file)
-                    if (entry.Name.EndsWith(".hjson", StringComparison.Ordinal) && LocalizationLoader.TryGetCultureAndPrefixFromPath(entry.Name, out var language, out _))
+                foreach (var path in AssetIndex.For(file).Languages)
+                    if (LocalizationLoader.TryGetCultureAndPrefixFromPath(path, out var language, out _))
                         cultures.Add(language);
                 foreach (var culture in cultures) Loading.Translate(file, culture, new());
             }

@@ -28,6 +28,7 @@ public sealed class StartupCache
         if (cache?.Prediction == null || Terraria.Main.dedServ) return;
         if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(mod.Code) is not { } context || context == System.Runtime.Loader.AssemblyLoadContext.Default) return;
         var file = Loading.FileOf(context);
+        AssetIndex.Bind(mod.RootContentSource, file);
         cache.Prediction.Prepare(mod, file, cache.ids[file]);
     }
     public int TextureHits => hits;
@@ -36,6 +37,7 @@ public sealed class StartupCache
     public static void Start(TmodFile[] files, bool offline = false)
     {
         Registrar.Reset();
+        PackIndex.Restored = PackIndex.Indexed = 0;
         Current = new StartupCache(Root, files, offline);
         if (!offline) Current.Hooks = new HookPreparation(Current);
     }
@@ -192,5 +194,6 @@ public sealed class StartupCache
         }
         FastLoad.Mark($"Startup reuse: {cache.indexes}/{cache.ids.Count} type indexes, {cache.hits} texture reads, {cache.images.Count} prepared textures");
         FastLoad.Mark($"Direct registrations: {Registrar.Count}");
+        FastLoad.Mark($"Manifest: {PackIndex.Restored} assemblies, {PackIndex.Indexed} method selections");
     }
 }

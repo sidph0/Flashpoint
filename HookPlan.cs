@@ -1,0 +1,73 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using Mono.Cecil;
+using Mono.Cecil.Cil;
+using MonoMod.Cil;
+using Terraria.ModLoader;
+using Terraria.ModLoader.Core;
+
+// This version's camera edit only inserts one static call after the first
+// SystemLoader.ModifyScreenPosition call. Other manipulators still run verbatim.
+public static class HookPlan
+{
+    private static readonly Guid Version = new("4eab4274-e65d-47e8-bcca-b88d1232f847");
+    private const string Owner = "TempestHighFPSAndPerformance.MotionInterpolationSystem";
+    private const string Edit = "Main_DoDraw_UpdateCameraPosition_IL";
+    private const string Capture = "CapturePreTruncateScreenPosition";
+    private static readonly ConditionalWeakTable<Assembly, Plan> Plans = new();
+    private sealed record Plan(MethodInfo Edit, MethodInfo Call, int Position);
+
+    internal static void Compile(ModuleDefinition mod, ModuleDefinition engine, TmodFile file, byte[] key)
+    {
+        if (mod.Mvid != Version) return;
+        var owner = mod.GetType(Owner);
+        var edit = owner.Methods.Single(m => m.Name == Edit);
+        var capture = owner.Methods.Single(m => m.Name == Capture && m.IsStatic && !m.HasParameters);
+        var target = engine.GetType("Terraria.Main").Methods.Single(m => m.Name == "DoDraw_UpdateCameraPosition");
+        var instructions = target.Body.Instructions;
+        var position = instructions.IndexOf(instructions.First(i => i.OpCode == OpCodes.Call &&
+            i.Operand is MethodReference method && method.DeclaringType.FullName == typeof(SystemLoader).FullName && method.Name == "ModifyScreenPosition"));
+        using var data = new MemoryStream();
+        using var writer = new BinaryWriter(data);
+        writer.Write(edit.MetadataToken.ToInt32());
+        writer.Write(capture.MetadataToken.ToInt32());
+        writer.Write(position);
+        StartupCache.Current.Save(Forge.Slot(file) + ".edit", data.ToArray(), key);
+    }
+
+    internal static void Bind(Assembly assembly, TmodFile file, byte[] key)
+    {
+        if (assembly.ManifestModule.ModuleVersionId != Version) return;
+        var bytes = StartupCache.Current.Read(Forge.Slot(file) + ".edit", 12, key);
+        if (bytes?.Length != 12) return;
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        Type owner = assembly.GetType(Owner, true);
+        var edit = owner.GetMethod(Edit, flags);
+        var capture = owner.GetMethod(Capture, flags);
+        if (edit.MetadataToken == BitConverter.ToInt32(bytes) && capture.MetadataToken == BitConverter.ToInt32(bytes, 4))
+            Plans.Add(assembly, new Plan(edit, capture, BitConverter.ToInt32(bytes, 8)));
+    }
+
+    public static void Invoke(ILContext context, ILContext.Manipulator apply)
+    {
+        if (apply.Target != null || !Plans.TryGetValue(apply.Method.Module.Assembly, out var plan) ||
+            apply.Method != plan.Edit || apply.GetInvocationList().Length != 1) {
+            context.Invoke(apply);
+            return;
+        }
+        context.Invoke(il => {
+            // Other mods can move this instruction. Use the same first-match
+            // semantics as the original edit, retaining MonoMod's label handling.
+            for (int i = 0; i < il.Instrs.Count; i++) {
+                if (il.Instrs[i].OpCode != OpCodes.Call || !il.Instrs[i].MatchCall(typeof(SystemLoader), "ModifyScreenPosition")) continue;
+                new ILCursor(il).Goto(il.Instrs[i], MoveType.After).EmitCall(plan.Call);
+                FastLoad.Mark($"Hook plan: applied validated camera insertion at {i} (original {plan.Position})");
+                return;
+            }
+            apply(il);
+        });
+    }
+}

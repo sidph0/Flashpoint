@@ -18,7 +18,7 @@ For **warm standby**, run `Flashpoint.bat -profile MyServer -standby`. Save and 
 
 After saving a server profile, close the game and run `pwsh -NoProfile -File .\Forge.ps1 -Profile MyServer`. Forge reads the enabled list and requires trusted local `.tmod` files named after the mods. Use `-Mods 'D:\MyMods'` for an alternate folder. This tool loads assemblies from the pack. Use it only with mods you trust. It does not download updates or change the original archives.
 
-Forge prepares type and constructor eligibility, Daybreak hook metadata and binary language tables. Run it again after updating the pack. Changes invalidate the affected mod and its dependency consumers. Normal launches also regenerate missing data as needed. Reloads still execute the mods' code and check the server's requirements.
+Forge prepares assembly manifests, ordered registration and JIT candidates, asset indexes, supported hook edits and binary language tables. Run it again after updating the pack. Changes invalidate the affected mod and its dependency consumers. In fixed mode, missing or damaged index files fall back to normal discovery. Live mod filters, server checks and dynamic callbacks still run. Detailed callback timings and method selection comparisons run only with `-auditload`.
 
 ## Optional fixed pack
 

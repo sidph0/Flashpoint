@@ -46,7 +46,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation') { "$PSScriptRoot\$name.cs" }
+$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan') { "$PSScriptRoot\$name.cs" }
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -233,6 +233,10 @@ try {
         $copy = One ($update.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::.ctor(MonoMod.Utils.DynamicMethodDefinition)' })
         $copy.OpCode = [OpCodes]::Call
         $copy.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Editable)))
+        $apply = One ($state.Methods | Where-Object Name -eq InvokeManipulator)
+        $applyCall = One ($apply.Body.Instructions | Where-Object { $_.Operand -like '*ILContext::Invoke(*' })
+        $applyCall.OpCode = [OpCodes]::Call
+        $applyCall.Operand = $rt.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq Invoke)))
         $rt.Write("$client\$detour", [WriterParameters]@{WriteSymbols=$true})
     } finally { $rt.Dispose() }
 
@@ -251,8 +255,35 @@ try {
     $collectible.Operand = Hook Collectible FixedPack
     $loadAssembly = One ($context.Methods | Where-Object Name -eq LoadAssembly)
     $streamLoad = One ($loadAssembly.Body.Instructions | Where-Object { $_.Operand.Name -eq 'LoadFromStream' })
+    $il = $loadAssembly.Body.GetILProcessor()
+    $il.InsertBefore($streamLoad, $il.Create([OpCodes]::Ldarg_1))
+    $loadAll = One ($context.Methods | Where-Object Name -eq LoadAssemblies)
+    $primary = One ($loadAll.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetModAssembly' -and $_.Offset -eq 0x70 })
+    $primary.Operand = Hook Primary FixedPack
+    $pdb = One ($loadAll.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetModPdb' })
+    $pdb.Operand = Hook Symbols FixedPack
+    # An exact, verified Forge plan replaces the metadata-only loader, not tML's
+    # validation and error path for ordinary or newly changed assemblies.
+    $il = $loadAll.Body.GetILProcessor()
+    $meta = One ($loadAll.Body.Instructions | Where-Object { $_.Operand -like '*ModLoadContext/MetadataResolver::.ctor*' })
+    $store = One ($loadAll.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stfld' -and $_.Operand.Name -eq 'loadableTypes' })
+    $insert = $meta
+    $miss = $il.Create([OpCodes]::Pop)
+    $il.InsertBefore($insert, $il.Create([OpCodes]::Dup))
+    $il.InsertBefore($insert, $il.Create([OpCodes]::Call, (Hook Restore PackIndex)))
+    $il.InsertBefore($insert, $il.Create([OpCodes]::Dup))
+    $il.InsertBefore($insert, $il.Create([OpCodes]::Brfalse_S, $miss))
+    $il.InsertBefore($insert, $il.Create([OpCodes]::Br, $store))
+    $il.InsertBefore($insert, $miss)
+    foreach ($op in $loadAll.Body.Instructions) {
+        if ($op.OpCode.OperandType -eq 'ShortInlineBrTarget') { $op.OpCode = [OpCodes].GetField($op.OpCode.Code.ToString().Replace('_S','')).GetValue($null) }
+    }
     $streamLoad.OpCode = [OpCodes]::Call
     $streamLoad.Operand = Hook Load FixedPack
+    $length = One ($loadAssembly.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldlen' -and $_.Previous.OpCode.Code -eq 'Ldarg_1' })
+    $length.OpCode = [OpCodes]::Ldarg_0
+    $length.Next.OpCode = [OpCodes]::Call
+    $length.Next.Operand = Hook CodeSize FixedPack
     $loader = $engine.GetType('Terraria.ModLoader.ModLoader')
     $run = One ($loader.Methods | Where-Object Name -eq Load)
     $il = $run.Body.GetILProcessor()
@@ -286,6 +317,10 @@ try {
     $il.InsertAfter($selected, $il.Create([OpCodes]::Call, (Hook EndChecks Startup)))
     $failure = One ($run.Body.ExceptionHandlers | Where-Object { $_.CatchType.FullName -eq 'System.Exception' })
     $il.InsertAfter($failure.HandlerStart, $il.Create([OpCodes]::Call, (Hook EndChecks Startup)))
+    foreach ($handler in $run.Body.ExceptionHandlers) {
+        $il.InsertAfter($handler.HandlerStart, $il.Create([OpCodes]::Call, (Hook ReleasePins FixedPack)))
+        $il.InsertAfter($handler.HandlerStart, $il.Create([OpCodes]::Call, (Hook Reset RecipeItems)))
+    }
     $readTable = One ($archive.Methods | Where-Object Name -eq Read)
     $table = One ($readTable.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stfld' -and $_.Operand.Name -eq 'fileTable' })
     $il = $readTable.Body.GetILProcessor()
@@ -361,7 +396,7 @@ try {
     $il.Emit([OpCodes]::Ldarg_1)
     $il.Emit([OpCodes]::Ldarg_0)
     $il.Emit([OpCodes]::Ldfld, (One ($select.DeclaringType.Fields | Where-Object Name -eq filter)))
-    $il.Emit([OpCodes]::Call, (Hook SelectMethods))
+    $il.Emit([OpCodes]::Call, (Hook Methods PackIndex))
     $il.Emit([OpCodes]::Ret)
 
     # Use Terraria's quick splash. DrawSplash still waits for assets, music, art and engine JIT.
@@ -459,10 +494,8 @@ try {
         }
     }
     $types = One ($autoload.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
-    $types.Operand = Hook ContentTypes Loading
-    $filter = One ($autoload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldftn' -and $_.Operand.Name -eq '<Autoload>b__140_0' })
-    $afterFilter = $filter.Next.Next.Next.Next.Next
-    if ($afterFilter.Previous.Operand.Name -ne 'Where') { throw 'Unexpected content filter' }
+    $types.Operand = Hook Ordered PackIndex
+    $afterFilter = (One ($autoload.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OrderBy' })).Next
     for ($op = $types.Next; $op -ne $afterFilter; $op = $op.Next) {
         $op.OpCode = [OpCodes]::Nop
         $op.Operand = $null
@@ -470,8 +503,25 @@ try {
     $configTypes = One ($mod.Methods | Where-Object Name -eq AutoloadConfig)
     $discover = One ($configTypes.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
     $discover.Operand = Hook ConfigTypes Loading
-    # Retain the engine's interface enumeration, including multiple IAutoload<T> implementations.
     $dispatch = One ($mod.Methods | Where-Object Name -eq TryAutoload)
+    $contracts = One ($dispatch.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetInterfaces' })
+    $contracts.OpCode = [OpCodes]::Call
+    $contracts.Operand = Hook Contracts PackIndex
+    $enumerator = One ($dispatch.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetEnumerator' })
+    for ($op = $contracts.Next; $op -ne $enumerator; $op = $op.Next) {
+        $op.OpCode = [OpCodes]::Nop
+        $op.Operand = $null
+    }
+    $group = 0
+    foreach ($category in 'GoreLoader','CloudLoader','BackgroundTextureLoader','MusicLoader') {
+        $method = One ($engine.GetType("Terraria.ModLoader.$category").Methods | Where-Object Name -like 'Autoload*')
+        $scan = One ($method.Body.Instructions | Where-Object { $_.Operand.Name -eq 'EnumerateAssets' })
+        $il = $method.Body.GetILProcessor()
+        $il.InsertBefore($scan, $il.Create([OpCodes]::Ldc_I4, [int]$group))
+        $scan.OpCode = [OpCodes]::Call
+        $scan.Operand = Hook Assets AssetIndex
+        $group++
+    }
     $begin = One ($dispatch.Body.Instructions | Where-Object { $_.Operand -like '*Mod::_autoloadInvoker' })
     $end = One ($dispatch.Body.Instructions | Where-Object { $_.Operand -like '*MethodBase::Invoke*' })
     if ($end.Next.OpCode.Code -ne 'Pop') { throw 'Unexpected autoload call layout' }
@@ -495,6 +545,14 @@ try {
     }
 
     $recipe = $engine.GetType('Terraria.Recipe')
+    $materials = One ($recipe.Methods | Where-Object Name -eq UpdateMaterialFieldForAllRecipes)
+    $sampleFix = One ($engine.GetType('Terraria.ID.ContentSamples').Methods | Where-Object Name -eq FixItemsAfterRecipesAreAdded)
+    foreach ($method in $materials, $sampleFix) {
+        foreach ($refresh in ($method.Body.Instructions | Where-Object { $_.Operand -like '*Terraria.Item::Refresh(System.Boolean)' })) {
+            $refresh.OpCode = [OpCodes]::Call
+            $refresh.Operand = Hook Refresh RecipeItems
+        }
+    }
     $crafted = One ($recipe.Methods | Where-Object Name -eq UpdateWhichItemsAreCrafted)
     $index = One ($crafted.Body.Instructions | Where-Object { $_.Operand.Name -eq 'CraftingRecipeIndices' })
     $convert = One ($crafted.Body.Instructions | Where-Object { $_.Operand.Name -eq '<UpdateWhichItemsAreCrafted>b__65_0' })
@@ -691,6 +749,10 @@ try {
     foreach ($name in 'OnModLoad','PostSetupContent','AddRecipes','PostAddRecipes','PostSetupRecipes','AddRecipeGroups') {
         TimeCalls (One ($systems.Methods | Where-Object Name -eq $name)) @($name) -Instance
     }
+    $recipeSetup = One ($load.Body.Instructions | Where-Object { $_.Operand.Name -eq 'SetupRecipes' })
+    $il = $load.Body.GetILProcessor()
+    $il.InsertBefore($recipeSetup, $il.Create([OpCodes]::Call, (Hook Begin RecipeItems)))
+    $il.InsertAfter($recipeSetup, $il.Create([OpCodes]::Call, (Hook Finish RecipeItems)))
     TimeCalls (One ($content.Methods | Where-Object Name -eq SetupRecipes)) @('SetupRecipes','PostSetupRecipes','AddRecipeGroups')
     TimeCalls $load @('ResizeArrays','Initialize','ReloadLanguage','SetupRecipes','SetupBestiary','LoadModContent')
     TimeCalls (One ($main.Methods | Where-Object Name -eq Initialize)) @('Initialize','Initialize_AlmostEverything','ClientInitialize')

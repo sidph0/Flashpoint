@@ -14,11 +14,13 @@ public static class LoadProfile
     private static readonly string Trace = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "registration.local.log");
     private static bool first = true;
 
-    internal static bool InCallback => phases != null;
-    public static long Begin() => Stopwatch.GetTimestamp();
+    [ThreadStatic] private static bool inCallback;
+    internal static bool InCallback => inCallback;
+    public static long Begin() => !inCallback || Audit ? Stopwatch.GetTimestamp() : 0;
 
     public static void End(long start, string label)
     {
+        if (start == 0) return;
         long ticks = Stopwatch.GetTimestamp() - start;
         if (phases == null) {
             if (ticks >= Stopwatch.Frequency / 100)
@@ -31,10 +33,10 @@ public static class LoadProfile
 
     public static void EndInstance(long start, string label, object receiver)
     {
+        if (!Audit) return;
         var elapsed = Stopwatch.GetElapsedTime(start);
         if (receiver is ModSystem && label.StartsWith("ModSystem.", StringComparison.Ordinal)) {
-            if (elapsed.TotalMilliseconds >= 1 || Audit)
-                FastLoad.Mark($"System {receiver.GetType().FullName}.{label[10..]}: {elapsed.TotalMilliseconds:F3} ms");
+            FastLoad.Mark($"System {receiver.GetType().FullName}.{label[10..]}: {elapsed.TotalMilliseconds:F3} ms");
         }
         else {
             End(start, label);
@@ -45,16 +47,26 @@ public static class LoadProfile
 
     public static void Callback(Action<Mod> load, Mod mod)
     {
+        try {
+            inCallback = true;
+            if (Audit) Measure(load, mod);
+            else load(mod);
+        }
+        finally {
+            inCallback = false;
+            HookBatch.Flush();
+        }
+    }
+
+    private static void Measure(Action<Mod> load, Mod mod)
+    {
         var measurements = new Dictionary<string, (int Count, long Ticks)>();
         TimeSpan waits = TimeSpan.Zero;
         void Blocked(TimeSpan duration) => waits += duration;
         phases = measurements;
         AssetRepository.OnBlockingLoadCompleted += Blocked;
         var start = Begin();
-        try {
-            try { load(mod); }
-            finally { HookBatch.Flush(); }
-        }
+        try { load(mod); }
         finally {
             AssetRepository.OnBlockingLoadCompleted -= Blocked;
             phases = null;
@@ -66,18 +78,16 @@ public static class LoadProfile
                 text.Append($"; {label} x{value.Count}: {1000.0 * value.Ticks / Stopwatch.Frequency:F1} ms");
             FastLoad.Mark(text.ToString());
         }
-        if (Audit) {
-            using var output = new StreamWriter(Trace, append: !first);
-            first = false;
-            output.WriteLine($"{mod.Name}:{string.Join(',', measurements.Keys)}");
-            foreach (var item in mod.GetContent()) {
-                var type = item.GetType();
-                var api = type;
-                while (api != null && api.Assembly != typeof(Mod).Assembly) api = api.BaseType;
-                var id = api?.GetProperty("Type", BindingFlags.Instance | BindingFlags.Public);
-                var number = id?.PropertyType == typeof(int) || id?.PropertyType == typeof(ushort) ? id.GetValue(item) : null;
-                output.WriteLine($"{type.FullName}:{number}");
-            }
+        using var output = new StreamWriter(Trace, append: !first);
+        first = false;
+        output.WriteLine($"{mod.Name}:{string.Join(',', measurements.Keys)}");
+        foreach (var item in mod.GetContent()) {
+            var type = item.GetType();
+            var api = type;
+            while (api != null && api.Assembly != typeof(Mod).Assembly) api = api.BaseType;
+            var id = api?.GetProperty("Type", BindingFlags.Instance | BindingFlags.Public);
+            var number = id?.PropertyType == typeof(int) || id?.PropertyType == typeof(ushort) ? id.GetValue(item) : null;
+            output.WriteLine($"{type.FullName}:{number}");
         }
     }
 }

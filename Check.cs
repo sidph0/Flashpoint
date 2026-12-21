@@ -174,6 +174,38 @@ static class Check
         public void OpenGeneric<T>() { }
     }
 
+    static void CheckSchedule()
+    {
+        int[][] parents = { Array.Empty<int>(), new[] { 0 }, new[] { 0 }, new[] { 1, 2 } };
+        var visits = new int[parents.Length];
+        Loading.Schedule(parents, 0, i => {
+            if (parents[i].Any(p => Volatile.Read(ref visits[p]) != 1)) throw new Exception("Dependency loaded late");
+            Interlocked.Increment(ref visits[i]);
+        }, CancellationToken.None);
+        if (visits.Any(n => n != 1)) throw new Exception("Duplicate or missing assembly");
+        var order = new List<int>();
+        parents[0] = new[] { 3 };
+        Loading.Schedule(parents, 0, order.Add, CancellationToken.None);
+        if (!order.SequenceEqual(Enumerable.Range(0, 4))) throw new Exception("Forward reference reordered");
+        using var cancel = new CancellationTokenSource();
+        cancel.Cancel();
+        try { Loading.Schedule(parents, 0, order.Add, cancel.Token); throw new Exception("Ignored scheduler cancellation"); }
+        catch (OperationCanceledException) { }
+    }
+
+    static void CheckItemHeaders()
+    {
+        var cache = new RecipeItems();
+        var item = new Terraria.Item { netID = 530, type = 0, prefix = 3, stack = 200, favorited = true };
+        foreach (int n in new[] { 200, 1, 200, 65537 }) {
+            item.stack = n;
+            cache.WriteHeader(item);
+            using var expected = new MemoryStream();
+            Terraria.ModLoader.IO.ItemIO.Send(item, new BinaryWriter(expected), true, true);
+            if (!cache.HeaderBytes.SequenceEqual(expected.ToArray())) throw new Exception("Item template changed a stack, prefix or favorite");
+        }
+    }
+
     static void CheckSelection()
     {
         var type = typeof(Properties);
@@ -217,6 +249,8 @@ static class Check
         add("raw.png", bytes);
         add("packed.raw", bytes);
         add("prepared.rawimg", bytes);
+        add("AutoloadedEffects/Filters/Moon.xnb", bytes);
+        add("Compiler/AutoloadedEffects/Filters/Skip.xnb", bytes);
         add("Localization/en-US.hjson", Encoding.UTF8.GetBytes("{\"Greeting\":\"Hello\"}"));
         typeof(TmodFile).GetMethod("Save", hidden).Invoke(source, null);
         Startup.ReadHeader(path);
@@ -236,6 +270,16 @@ static class Check
             if (initial.ReadByte() != 'a') throw new Exception("Initial asset open failed");
         }
         using var opened = file.Open();
+        StartupCache.Start(new[] { file });
+        void VerifyAssets(TmodFile archive) {
+            var assets = AssetIndex.For(archive);
+            if (assets.Textures.Single().Name != "prepared.rawimg" || assets.Effects.Single().Name != "AutoloadedEffects/Filters/Moon.xnb" ||
+                assets.Languages.Single() != "Localization/en-US.hjson") throw new Exception("Wrong indexed asset categories");
+        }
+        VerifyAssets(file);
+        var reopened = Archive(null);
+        using (reopened.Open()) VerifyAssets(reopened);
+        StartupCache.Reset();
         if (!file.Single(f => f.Name == "packed.raw").IsCompressed) throw new Exception("Expected compressed test data");
         using var raw = file.GetStream("raw.png", true);
         raw.Seek(bytes.Length - 3, SeekOrigin.Begin);
@@ -619,6 +663,8 @@ static class Check
         if (flashpoint && args[1] == "cached") {
             CheckEnginePreload();
             CheckSelection();
+            CheckSchedule();
+            CheckItemHeaders();
             CheckRegistration();
             CheckArchive();
             CheckDaybreak();

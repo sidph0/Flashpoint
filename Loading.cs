@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
@@ -42,27 +43,65 @@ public static class Loading
 
         // Let tML initialize its process-wide redirects before any concurrent loads.
         // Do not reorder a forward reference, or run the debugger's dump path concurrently.
-        int end = next;
-        if (start > 0 && Ready(contexts[start]) && !Debugger.IsAttached && !Terraria.Program.LaunchParameters.ContainsKey("-dumpasm")) {
-            int limit = Math.Min(contexts.Count, start + Math.Min(4, Environment.ProcessorCount));
-            while (end < limit && Ready(contexts[end])) end++;
-        }
         void Prepare(int index)
         {
+            token.ThrowIfCancellationRequested();
             var context = contexts[index];
             Load.CreateDelegate<Action>(context)();
             var assembly = CodeOf(context);
             Metadata.Add(assembly, new Candidates(assembly, context));
+            AssetIndex.For(FileOf(context));
         }
-        if (end == next) Prepare(start);
-        else Parallel.For(start, end, new ParallelOptions { CancellationToken = token }, Prepare);
+        if (Debugger.IsAttached || Terraria.Program.LaunchParameters.ContainsKey("-dumpasm")) {
+            Prepare(start);
+            if (next == contexts.Count) FixedPack.ReleasePins();
+            return;
+        }
+        try {
+            if (start == 0) Prepare(start++);
+            var order = new Dictionary<AssemblyLoadContext, int>();
+            for (int i = 0; i < contexts.Count; i++) order.Add(contexts[i], i);
+            var parents = new int[contexts.Count][];
+            for (int i = start; i < contexts.Count; i++)
+                parents[i] = Parents(contexts[i]).Select(p => order[p]).ToArray();
+            Schedule(parents, start, Prepare, token);
+        }
+        finally { FixedPack.ReleasePins(); }
     }
 
-    private static bool Ready(AssemblyLoadContext context)
+    // Only the assembly and metadata preparation phase runs out of order. Keep
+    // the first load serial and preserve tML's ordering for forward weak references.
+    public static void Schedule(int[][] parents, int start, Action<int> prepare, CancellationToken token)
     {
-        foreach (var dep in Parents(context))
-            if (CodeOf(dep) == null) return false;
-        return true;
+        int n = parents.Length;
+        var dependents = new List<int>[n];
+        var remaining = new int[n];
+        var ready = new Queue<int>();
+        for (int i = start; i < n; i++) {
+            foreach (int p in parents[i]) {
+                if (p < start) continue;
+                if (p >= i) {
+                    for (int j = start; j < n; j++) { token.ThrowIfCancellationRequested(); prepare(j); }
+                    return;
+                }
+                (dependents[p] ??= new()).Add(i);
+                remaining[i]++;
+            }
+            if (remaining[i] == 0) ready.Enqueue(i);
+        }
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount), CancellationToken = token };
+        while (ready.Count != 0) {
+            token.ThrowIfCancellationRequested();
+            var wave = ready.ToArray();
+            ready.Clear();
+            if (wave.Length == 1) prepare(wave[0]);
+            else Parallel.ForEach(wave, options, prepare);
+            foreach (int i in wave) {
+                if (dependents[i] == null) continue;
+                foreach (int child in dependents[i])
+                    if (--remaining[child] == 0) ready.Enqueue(child);
+            }
+        }
     }
 
     // Pure type inspection only. Attribute constructors, user code, stable sorting
@@ -119,8 +158,7 @@ public static class Loading
         int queued = 0;
         foreach (var mod in ModLoader.Mods) {
             if (AssemblyLoadContext.GetLoadContext(mod.Code) is not { } context || !Context.IsInstanceOfType(context)) continue;
-            foreach (var entry in FileOf(context)) {
-                if (!IsEffect(entry.Name)) continue;
+            foreach (var entry in AssetIndex.For(FileOf(context)).Effects) {
                 mod.Assets.Request<Effect>(entry.Name[..^4], AssetRequestMode.AsyncLoad);
                 queued++;
             }

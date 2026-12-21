@@ -15,7 +15,7 @@ using Terraria.ModLoader.Core;
 
 public static class FixedPack
 {
-    private sealed record Image(string Archive, string IL, string Native);
+    private sealed record Image(string Archive, long Length, string Native);
     private sealed record Pack(string Engine, Dictionary<string, Image> Images);
     private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "FixedPacks");
     private static readonly bool Enabled = Array.IndexOf(Environment.GetCommandLineArgs(), "-fixed") >= 0 &&
@@ -23,6 +23,9 @@ public static class FixedPack
     private static Pack active;
     private static string folder;
     private static int loaded;
+    private static readonly Dictionary<string, FileStream> Pins = new();
+    // Dedicated marker: an empty embedded library is not the primary mod DLL.
+    private static readonly byte[] Native = new byte[0];
     public static bool Collectible() => !Enabled;
     public static bool RequireRestart(bool network)
     {
@@ -57,7 +60,7 @@ public static class FixedPack
                 using var opened = file.Open();
                 byte[] bytes = file.GetModAssembly();
                 File.WriteAllBytes(ImagePath(input, name), bytes);
-                images.Add(name, new Image(Convert.ToHexString(file.Hash), Convert.ToHexString(SHA256.HashData(bytes)), null));
+                images.Add(name, new Image(Convert.ToHexString(file.Hash), bytes.LongLength, null));
             }
             var client = Path.GetDirectoryName(typeof(Mod).Assembly.Location);
             var refs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -109,32 +112,47 @@ public static class FixedPack
         if (pack?.Engine != Engine || pack.Images.Count != files.Length || files.Any(file =>
             !pack.Images.TryGetValue(file.Name, out var image) || image.Archive != Convert.ToHexString(file.Hash)))
             throw new InvalidOperationException("Fixed pack missing or changed. Close Flashpoint and run Forge with -Fixed, or start without -fixed.");
-        foreach (var file in files) {
-            using var image = File.OpenRead(ImagePath(folder, file.Name));
-            if (Hash(image) != pack.Images[file.Name].Native) throw new InvalidDataException("Fixed image changed. Rebuild the pack.");
+        try {
+            foreach (var file in files) {
+                var image = File.OpenRead(ImagePath(folder, file.Name));
+                Pins.Add(file.Name, image);
+                if (Hash(image) != pack.Images[file.Name].Native) throw new InvalidDataException("Fixed image changed. Rebuild the pack.");
+            }
+            active = pack;
         }
-        active = pack;
+        finally { if (active == null) ReleasePins(); }
         FastLoad.Mark($"Fixed pack validated: {files.Length} archives");
     }
 
-    public static Assembly Load(AssemblyLoadContext context, Stream code, Stream symbols)
+    public static void ReleasePins()
     {
-        if (active == null) return context.LoadFromStream(code, symbols);
-        var image = active.Images[context.Name];
-        var signature = Hash(code);
-        code.Position = 0;
-        if (signature != image.IL) return context.LoadFromStream(code, symbols); // Embedded library.
-        string path = ImagePath(folder, context.Name);
-        using var pin = File.OpenRead(path);
-        if (Hash(pin) != image.Native) throw new InvalidDataException("Fixed image changed during launch");
-        var assembly = context.LoadFromAssemblyPath(path);
+        foreach (var pin in Pins.Values) pin.Dispose();
+        Pins.Clear();
+    }
+
+    // These substitutions apply only to the mod's primary DLL. Embedded libraries
+    // still use tML's byte streams and remain available to its metadata resolver.
+    public static byte[] Primary(TmodFile file) => active == null || Debugger.IsAttached || Program.LaunchParameters.ContainsKey("-dumpasm")
+        ? file.GetModAssembly() : Native;
+    public static byte[] Symbols(TmodFile file) => active == null || Debugger.IsAttached || Program.LaunchParameters.ContainsKey("-dumpasm")
+        ? file.GetModPdb() : null;
+
+    public static Assembly Load(AssemblyLoadContext context, Stream code, Stream symbols, byte[] bytes)
+    {
+        if (active == null || !ReferenceEquals(bytes, Native)) return context.LoadFromStream(code, symbols);
+        var assembly = context.LoadFromAssemblyPath(Pins[context.Name].Name);
         Interlocked.Increment(ref loaded);
         return assembly;
     }
 
+    public static long CodeSize(byte[] code, AssemblyLoadContext context) => ReferenceEquals(code, Native) && active != null
+        ? active.Images[context.Name].Length : code.LongLength;
+
     public static void CheckLoaded()
     {
         if (active == null) return;
+        ReleasePins();
+        if (Debugger.IsAttached || Program.LaunchParameters.ContainsKey("-dumpasm")) return;
         if (loaded != active.Images.Count) throw new InvalidDataException("Not all fixed-pack assemblies were loaded");
         FastLoad.Mark($"Loaded {loaded} fixed-pack mod images");
     }

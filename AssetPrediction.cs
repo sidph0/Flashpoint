@@ -56,7 +56,7 @@ public sealed class AssetPrediction
         if (mod.RootContentSource is not TModContentSource) return;
         var assets = mod.Assets;
         if (previous.Count != 0) {
-            foreach (var entry in file) {
+            foreach (var entry in AssetIndex.For(file).Textures) {
                 long id = ((long)index << 32) | (uint)entry.Offset;
                 if (!previous.Contains(id) || !Eligible(entry) || entry.Length > Budget - bytes) continue;
                 string path = entry.Name[..^7];
@@ -92,7 +92,7 @@ public sealed class AssetPrediction
         using var writer = new BinaryWriter(output);
         lock (observed) {
             foreach (var (file, index) in files) {
-                foreach (var entry in file) {
+                foreach (var entry in AssetIndex.For(file).Textures) {
                     if (!Eligible(entry) || !observed.Contains((index, entry.Name))) continue;
                     long id = ((long)index << 32) | (uint)entry.Offset;
                     writer.Write(id);
