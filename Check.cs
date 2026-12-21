@@ -193,6 +193,45 @@ static class Check
         catch (OperationCanceledException) { }
     }
 
+    static void CheckTemplates()
+    {
+        StartupCache.Start(Array.Empty<TmodFile>(), offline: true);
+        using var engine = Mono.Cecil.ModuleDefinition.ReadModule(typeof(Terraria.Item).Assembly.Location);
+        typeof(ItemTemplates).GetMethod("Compile", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { engine });
+        ItemTemplates.Load();
+        int tested = 0;
+        var fields = typeof(Terraria.Item).GetFields(BindingFlags.Instance | BindingFlags.Public)
+            .Where(f => f.FieldType == typeof(int) || f.FieldType == typeof(bool)).ToArray();
+        var expected = new Terraria.Item();
+        var actual = new Terraria.Item();
+        for (int part = 1; part <= 5; part++) {
+            var vanilla = typeof(Terraria.Item).GetMethod("SetDefaults" + part).CreateDelegate<Action<Terraria.Item, int>>();
+            for (int id = 1; id < Terraria.ID.ItemID.Count; id++) {
+                if (!ItemTemplates.Apply(actual, id, part)) continue;
+                vanilla(expected, id);
+                if (fields.Any(f => !Equals(f.GetValue(expected), f.GetValue(actual))))
+                    throw new Exception($"Default fields differ for item {id}");
+                tested++;
+            }
+        }
+        ItemTemplates.Finish();
+        if (tested == 0 || ItemTemplates.Apply(actual, 1, 1)) throw new Exception("Invalid template lifetime");
+        Console.WriteLine($"Verified {tested} constant item cases against original defaults");
+        var cache = StartupCache.Current;
+        void Verify(int[] outputs) {
+            var result = RecipePlan.Compile(outputs, 4, cache);
+            for (int type = 0; type < result.Length; type++) {
+                var indices = Enumerable.Range(0, outputs.Length).Where(i => outputs[i] == type);
+                if (!result[type].SequenceEqual(indices)) throw new Exception("Stale crafting indices");
+            }
+        }
+        Verify(new[] { 1, 3, -1, 1 });
+        Verify(new[] { 1, -1, 1, 3 });
+        Verify(new[] { 3, 3, 2, 3 });
+        Verify(Array.Empty<int>());
+        StartupCache.Reset();
+    }
+
     static void CheckItemHeaders()
     {
         var cache = new RecipeItems();
@@ -665,6 +704,7 @@ static class Check
             CheckSelection();
             CheckSchedule();
             CheckItemHeaders();
+            CheckTemplates();
             CheckRegistration();
             CheckArchive();
             CheckDaybreak();

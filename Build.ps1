@@ -46,7 +46,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan') { "$PSScriptRoot\$name.cs" }
+$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan') { "$PSScriptRoot\$name.cs" }
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -401,6 +401,19 @@ try {
 
     # Use Terraria's quick splash. DrawSplash still waits for assets, music, art and engine JIT.
     $main = $engine.GetType('Terraria.Main')
+    # Leave fonts, sound, render targets and explicit DoNotLoad requests alone.
+    $initializer = $engine.GetType('Terraria.Initializers.AssetInitializer')
+    $textures = One ($initializer.Methods | Where-Object Name -eq LoadTextures)
+    $il = $textures.Body.GetILProcessor()
+    foreach ($op in $textures.Body.Instructions) {
+        if ($op.OpCode.OperandType -eq 'ShortInlineBrTarget') {
+            $op.OpCode = [OpCodes].GetField($op.OpCode.Code.ToString().Replace('_S','')).GetValue($null)
+        }
+    }
+    foreach ($request in @($textures.Body.Instructions | Where-Object { $_.Operand.Name -eq 'LoadAsset' -and $_.Previous.OpCode.Code -eq 'Ldarg_0' })) {
+        $il.InsertBefore($request, $il.Create([OpCodes]::Call, (Hook SplashTextureMode FixedPack)))
+    }
+    TimeCalls (One ($initializer.Methods | Where-Object Name -eq LoadAssetsWhileInInitialBlackScreen)) @('LoadFonts','LoadTextures','LoadRenderTargetAssets','LoadSounds')
     # The graphics thread remains the only owner of FNA and Steam calls.
     $graphics = One ($main.Methods | Where-Object Name -eq LoadContent)
     $il = $graphics.Body.GetILProcessor()
@@ -504,6 +517,13 @@ try {
     $discover = One ($configTypes.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
     $discover.Operand = Hook ConfigTypes Loading
     $dispatch = One ($mod.Methods | Where-Object Name -eq TryAutoload)
+    $il = $dispatch.Body.GetILProcessor()
+    $first = $dispatch.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_1))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook TryStandard PackIndex)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
     $contracts = One ($dispatch.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetInterfaces' })
     $contracts.OpCode = [OpCodes]::Call
     $contracts.Operand = Hook Contracts PackIndex
@@ -544,6 +564,59 @@ try {
         $query.Operand = Hook ResizeTypes
     }
 
+    # Replace only literal stores inside the vanilla dispatch. Variant selection,
+    # mod callbacks and all other surrounding Item.SetDefaults logic stay live.
+    $item = $engine.GetType('Terraria.Item')
+    $set = One ($item.Methods | Where-Object { $_.Name -eq 'SetDefaults' -and $_.Parameters.Count -eq 3 })
+    $il = $set.Body.GetILProcessor()
+    foreach ($op in @($set.Body.Instructions)) {
+        if ($op.OpCode.OperandType -eq 'ShortInlineBrTarget') {
+            $op.OpCode = [OpCodes].GetField($op.OpCode.Code.ToString().Replace('_S','')).GetValue($null)
+        }
+        if ($op.OpCode.Code -ne 'Call' -or $op.Operand.Name -notmatch '^SetDefaults([1-5])$') { continue }
+        $part = [int]$Matches[1]
+        $typeField = $op.Previous.Operand
+        if ($typeField.Name -ne 'type') { throw 'Unexpected default dispatch' }
+        # Each case already has the receiver and type on the stack.
+        $next = $op.Next
+        $il.InsertBefore($op, $il.Create([OpCodes]::Ldc_I4, $part))
+        $il.InsertBefore($op, $il.Create([OpCodes]::Call, (Hook Apply ItemTemplates)))
+        $il.InsertBefore($op, $il.Create([OpCodes]::Brtrue, $next))
+        $il.InsertBefore($op, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($op, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($op, $il.Create([OpCodes]::Ldfld, $typeField))
+    }
+
+    # Delay only construction of the bestiary's visual tree. The database, drops,
+    # unlock state, filters and sort steps are built in their original order.
+    $ui = $engine.GetType('Terraria.GameContent.UI.States.UIBestiaryTest')
+    $uiCtor = One ($ui.Methods | Where-Object Name -eq '.ctor')
+    $build = One ($uiCtor.Body.Instructions | Where-Object { $_.Operand.Name -eq 'BuildPage' })
+    $page = $build.Operand
+    $pending = [FieldDefinition]::new('pagePending', [Mono.Cecil.FieldAttributes]::Private, $engine.TypeSystem.Boolean)
+    $ui.Fields.Add($pending)
+    $il = $uiCtor.Body.GetILProcessor()
+    $il.InsertBefore($build.Previous, $il.Create([OpCodes]::Call, (Hook Active FixedPack)))
+    $il.InsertBefore($build.Previous, $il.Create([OpCodes]::Brfalse_S, $build.Previous))
+    $il.InsertBefore($build.Previous, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($build.Previous, $il.Create([OpCodes]::Ldc_I4_1))
+    $il.InsertBefore($build.Previous, $il.Create([OpCodes]::Stfld, $pending))
+    $il.InsertBefore($build.Previous, $il.Create([OpCodes]::Ret))
+    $init = [MethodDefinition]::new('OnInitialize', [Mono.Cecil.MethodAttributes]'Public,Virtual,HideBySig', $engine.TypeSystem.Void)
+    $ui.Methods.Add($init)
+    $init.Body.GetILProcessor().Emit([OpCodes]::Ret)
+    foreach ($fn in ($ui.Methods | Where-Object Name -in 'OnInitialize','OnOpenPage','Recalculate','UpdateBestiaryGridRange','TryMovingPages','Draw','Update')) {
+        $il = $fn.Body.GetILProcessor()
+        $first = $fn.Body.Instructions[0]
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldfld, $pending))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldc_I4_0))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Stfld, $pending))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Call, $page))
+    }
     $recipe = $engine.GetType('Terraria.Recipe')
     $materials = One ($recipe.Methods | Where-Object Name -eq UpdateMaterialFieldForAllRecipes)
     $sampleFix = One ($engine.GetType('Terraria.ID.ContentSamples').Methods | Where-Object Name -eq FixItemsAfterRecipesAreAdded)
@@ -555,6 +628,13 @@ try {
     }
     $crafted = One ($recipe.Methods | Where-Object Name -eq UpdateWhichItemsAreCrafted)
     $index = One ($crafted.Body.Instructions | Where-Object { $_.Operand.Name -eq 'CraftingRecipeIndices' })
+    $il = $crafted.Body.GetILProcessor()
+    $first = $crafted.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Active FixedPack)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Build RecipePlan)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Stsfld, $index.Operand))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
     $convert = One ($crafted.Body.Instructions | Where-Object { $_.Operand.Name -eq '<UpdateWhichItemsAreCrafted>b__65_0' })
     $convert = $convert.Previous.Previous.Previous.Previous.Previous
     if ($convert.OpCode.Code -ne 'Ldsfld') { throw 'Unexpected recipe index projection' }
@@ -591,6 +671,8 @@ try {
     $il.InsertAfter($prepared.Next, $il.Create([OpCodes]::Call, (Hook Predict StartupCache)))
     $il = $load.Body.GetILProcessor()
     $il.InsertBefore($load.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook CheckLoaded FixedPack)))
+    $beforeSamples = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*ContentSamples::Initialize()' })
+    $il.InsertBefore($beforeSamples, $il.Create([OpCodes]::Call, (Hook Begin ItemTemplates)))
     # The final ret is a leave target. Replace it so every successful load seals the cache.
     $ret = One ($load.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })
     $ret.OpCode = [OpCodes]::Call

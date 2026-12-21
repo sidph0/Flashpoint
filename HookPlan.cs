@@ -22,6 +22,10 @@ public static class HookPlan
 
     internal static void Compile(ModuleDefinition mod, ModuleDefinition engine, TmodFile file, byte[] key)
     {
+        if (mod.Mvid == CalamityPlan.Version) {
+            CalamityPlan.Compile(engine, file, key);
+            return;
+        }
         if (mod.Mvid != Version) return;
         var owner = mod.GetType(Owner);
         var edit = owner.Methods.Single(m => m.Name == Edit);
@@ -40,6 +44,10 @@ public static class HookPlan
 
     internal static void Bind(Assembly assembly, TmodFile file, byte[] key)
     {
+        if (assembly.ManifestModule.ModuleVersionId == CalamityPlan.Version) {
+            CalamityPlan.Bind(assembly, file, key);
+            return;
+        }
         if (assembly.ManifestModule.ModuleVersionId != Version) return;
         var bytes = StartupCache.Current.Read(Forge.Slot(file) + ".edit", 12, key);
         if (bytes?.Length != 12) return;
@@ -53,6 +61,7 @@ public static class HookPlan
 
     public static void Invoke(ILContext context, ILContext.Manipulator apply)
     {
+        if (CalamityPlan.TryApply(context, apply)) return;
         if (apply.Target != null || !Plans.TryGetValue(apply.Method.Module.Assembly, out var plan) ||
             apply.Method != plan.Edit || apply.GetInvocationList().Length != 1) {
             context.Invoke(apply);

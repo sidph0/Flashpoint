@@ -17,7 +17,8 @@ public sealed class PackIndex
     public static int Restored, Indexed;
     private static readonly ConditionalWeakTable<Assembly, PackIndex> Plans = new();
     private readonly Dictionary<Type, (int Offset, int Count)> methods = new();
-    private readonly Dictionary<Type, Type[]> dispatch = new();
+    private readonly HashSet<Type> standard = new();
+    private readonly HashSet<Type> conditional = new();
     private readonly int[] tokens;
     private readonly Type[] content;
     private static readonly Type[] Standard = { typeof(ILoadable).GetInterfaces().Single(IsAutoload) };
@@ -67,6 +68,7 @@ public sealed class PackIndex
                 if (FastLoad.HasAutoloader(type)) {
                     var contracts = type.GetInterfaces().Where(IsAutoload).ToArray();
                     if (contracts.SequenceEqual(Standard)) flags |= 1;
+                    if (Attribute.IsDefined(type, typeof(AutoloadAttribute), inherit: true)) flags |= 2;
                     ordered.Add(i);
                 }
                 writer.Write(flags);
@@ -97,7 +99,9 @@ public sealed class PackIndex
         var list = new List<int>();
         for (int i = 0; i < count; i++) {
             var type = types[i] = module.ResolveType(reader.ReadInt32());
-            if ((reader.ReadByte() & 1) != 0) dispatch.Add(type, Standard);
+            byte flags = reader.ReadByte();
+            if ((flags & 1) != 0) standard.Add(type);
+            if ((flags & 2) != 0) conditional.Add(type);
             int n = reader.ReadInt32();
             if (n == LiveFilter) continue;
             if ((uint)n > data.Length / 4) throw new InvalidDataException("Invalid method count");
@@ -135,17 +139,24 @@ public sealed class PackIndex
         if (Plans.TryGetValue(assembly, out var plan)) {
             if (Audit && !plan.content.SequenceEqual(Loading.ContentTypes(assembly).OrderBy(t => t.FullName, StringComparer.InvariantCulture)))
                 throw new InvalidDataException($"Registration manifest differs for {assembly.GetName().Name}");
-            return plan.content.Where(Enabled);
+            if (plan.conditional.Count == 0) return plan.content;
+            return plan.content.Where(t => !plan.conditional.Contains(t) || Enabled(t));
         }
         return Loading.ContentTypes(assembly).Where(Enabled).OrderBy(t => t.FullName, StringComparer.InvariantCulture);
         static bool Enabled(Type type) => AutoloadAttribute.GetValue(type).NeedsAutoloading;
     }
 
-    public static IEnumerable<Type> Contracts(Type type)
+    // Use the original tML implementation, including any detours, without
+    // constructing an enumerator and resolving a generic dispatch per type.
+    public static bool TryStandard(Mod mod, Type type)
     {
-        if (Plans.TryGetValue(type.Assembly, out var plan) && plan.dispatch.TryGetValue(type, out var interfaces)) return interfaces;
-        return type.GetInterfaces().Where(IsAutoload);
+        if (!Plans.TryGetValue(type.Assembly, out var plan) || !plan.standard.Contains(type)) return false;
+        try { ILoadable.AutoloadImpl.Autoload(mod, type); }
+        catch (Exception e) { throw new TargetInvocationException(e); }
+        return true;
     }
+
+    public static IEnumerable<Type> Contracts(Type type) => type.GetInterfaces().Where(IsAutoload);
 
     public static IEnumerable<MethodBase> Methods(Type type, PreJITFilter filter)
     {

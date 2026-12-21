@@ -27,6 +27,15 @@ public static class FixedPack
     // Dedicated marker: an empty embedded library is not the primary mod DLL.
     private static readonly byte[] Native = new byte[0];
     public static bool Collectible() => !Enabled;
+    public static bool Active() => active != null;
+    public static ReLogic.Content.AssetRequestMode SplashTextureMode(ReLogic.Content.AssetRequestMode requested)
+    {
+        if (!Enabled || requested != ReLogic.Content.AssetRequestMode.ImmediateLoad) return requested;
+        // Readers marshal graphics work back to the main thread. Limit pending
+        // files while it is still inside LoadTextures, before Draw can pump them.
+        if (Main.Assets.PendingAssets >= 64) Main.Assets.TransferCompletedAssets();
+        return Main.Assets.PendingAssets < 64 ? ReLogic.Content.AssetRequestMode.AsyncLoad : requested;
+    }
     public static bool RequireRestart(bool network)
     {
         if (active == null) return false;

@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Threading;
@@ -179,6 +180,14 @@ public sealed class StartupCache
         var cache = Current;
         Reset();
         if (cache == null) return;
+        ItemTemplates.Finish();
+        if (FixedPack.Active() && !Terraria.Main.dedServ && Array.IndexOf(Environment.GetCommandLineArgs(), "-auditload") >= 0) {
+            var page = Terraria.Main.BestiaryUI;
+            bool deferred = !page.Children.Any();
+            page.Initialize();
+            if (!page.Children.Any()) throw new InvalidOperationException("Bestiary page failed to initialize");
+            FastLoad.Mark(deferred ? "Deferred bestiary controls verified" : "Bestiary previously opened by mod");
+        }
         cache.Hooks?.Finish(cache);
         cache.Prediction?.Finish(cache, cache.ids);
         FastLoad.Mark($"MonoMod IL batches: {HookBatch.Count}");

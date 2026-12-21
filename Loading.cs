@@ -191,6 +191,7 @@ public static class Loading
 
     public static void Clear()
     {
+        ItemTemplates.Finish();
         StartupCache.Reset();
         English.Clear();
     }

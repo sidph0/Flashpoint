@@ -126,6 +126,7 @@ public static class Forge
             }
         }
         using var engine = Mono.Cecil.ModuleDefinition.ReadModule(typeof(Mod).Assembly.Location);
+        ItemTemplates.Compile(engine);
         var targets = new Dictionary<int, (int Size, bool Edit)>();
         foreach (var file in files) {
             using var handle = file.Open();
