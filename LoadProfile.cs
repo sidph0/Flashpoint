@@ -23,20 +23,27 @@ public static class LoadProfile
     private static readonly long[] Frames = Array.IndexOf(Environment.GetCommandLineArgs(), "-frameprofile") >= 0 ? new long[120] : null;
     private static int frameCount;
     private static long lastDraw;
+    private static uint lastUpdate, maxUpdates;
 
     // Render intervals, not update ticks. No frame limiting or extra work on join.
     public static void Draw()
     {
+        WorldEntry.Draw();
         if (Frames == null || frameCount == Frames.Length) return;
-        if (Terraria.Main.gameMenu) { lastDraw = frameCount = 0; return; }
+        if (Terraria.Main.gameMenu) { lastDraw = frameCount = 0; maxUpdates = 0; return; }
         long now = Stopwatch.GetTimestamp();
-        if (lastDraw != 0) Frames[frameCount++] = now - lastDraw;
+        uint updates = Terraria.Main.GameUpdateCount;
+        if (lastDraw != 0) {
+            Frames[frameCount++] = now - lastDraw;
+            maxUpdates = Math.Max(maxUpdates, updates - lastUpdate);
+        }
+        lastUpdate = updates;
         lastDraw = now;
         if (frameCount != Frames.Length) return;
         double Ms(int index) => Frames[index] * 1000.0 / Stopwatch.Frequency;
         double firstInterval = Ms(0);
         Array.Sort(Frames);
-        FastLoad.Mark($"First 120 draw intervals: first {firstInterval:F2} ms, median {(Ms(59) + Ms(60)) / 2:F2} ms, p95 {Ms(113):F2} ms, max {Ms(119):F2} ms");
+        FastLoad.Mark($"First 120 draw intervals: first {firstInterval:F2} ms, median {(Ms(59) + Ms(60)) / 2:F2} ms, p95 {Ms(113):F2} ms, max {Ms(119):F2} ms, peak {maxUpdates} updates");
     }
     private static volatile Methods methods;
 
@@ -246,13 +253,14 @@ public static class LoadProfile
 
     public static void Callback(Action<Mod> load, Mod mod)
     {
+        bool previous = inCallback;
         try {
             inCallback = true;
             if (Audit || FixedPack.Active() && mod.Name == "CalamityHunt") Measure(load, mod);
             else load(mod);
         }
         finally {
-            inCallback = false;
+            inCallback = previous;
             HookBatch.Flush();
         }
     }

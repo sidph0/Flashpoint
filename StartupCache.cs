@@ -99,6 +99,7 @@ public sealed class StartupCache
         Current = new StartupCache(Root, files, offline);
         if (!offline && LoadProfile.Audit) LoadProfile.Start();
         if (!offline) Current.Hooks = new HookPreparation(Current);
+        if (!offline) WorldEntry.Prepare(Current, Current.key);
     }
     public static void Reset()
     {
@@ -157,7 +158,9 @@ public sealed class StartupCache
     internal byte[] Read(string name, int max, byte[] artifactKey = null) =>
         snapshot?.Find(name, max, artifactKey ?? key) ?? ReadFile(name, max, artifactKey);
 
-    private byte[] ReadFile(string name, int max, byte[] artifactKey)
+    internal byte[] ReadEntryPlan(string name, int max) => ReadFile(name, max, null, includeInSnapshot: false);
+
+    private byte[] ReadFile(string name, int max, byte[] artifactKey, bool includeInSnapshot = true)
     {
         string path = Path.Combine(folder, name);
         if (!File.Exists(path)) return null;
@@ -169,7 +172,7 @@ public sealed class StartupCache
             if (!header.SequenceEqual(artifactKey ?? key)) return null;
             var data = ReadPayload(file);
             if (data == null) return null;
-            snapshot?.Keep(name, artifactKey ?? key, data);
+            if (includeInSnapshot) snapshot?.Keep(name, artifactKey ?? key, data);
             return data;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
@@ -178,7 +181,11 @@ public sealed class StartupCache
         }
     }
 
-    internal void Save(string name, ReadOnlySpan<byte> data, byte[] artifactKey = null)
+    internal void Save(string name, ReadOnlySpan<byte> data, byte[] artifactKey = null) => Write(folder, name, data, artifactKey ?? key);
+
+    internal static void SaveEntry(string name, ReadOnlySpan<byte> data, byte[] key) => Write(Root, name, data, key);
+
+    private static void Write(string folder, string name, ReadOnlySpan<byte> data, byte[] key)
     {
         var path = Path.Combine(folder, name);
         var temp = path + "." + Guid.NewGuid().ToString("N");
@@ -186,7 +193,7 @@ public sealed class StartupCache
             Directory.CreateDirectory(folder);
             try {
                 using (var output = File.Open(temp, FileMode.CreateNew, FileAccess.Write)) {
-                    output.Write(artifactKey ?? key);
+                    output.Write(key);
                     output.Write(SHA256.HashData(data));
                     output.Write(data);
                 }
@@ -340,7 +347,7 @@ public sealed class StartupCache
             FastLoad.Mark("Cannot persist startup snapshot; using individual artifacts.");
         }
         cache.Prediction?.Finish(cache);
-        FastLoad.Mark($"MonoMod IL batches: {HookBatch.Count}");
+        HookPlan.Finish();
         if (cache.dirty != 0) {
             using var data = new MemoryStream(cache.bytes);
             using var writer = new BinaryWriter(data);

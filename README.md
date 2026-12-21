@@ -38,7 +38,11 @@ Normal launches also use Forge registration order when the live type list matche
 
 Flashpoint automatically generates factories for assemblies with at least 32 eligible public constructors. Fixed mode uses the verified local factories from Forge. Use `-generatedregistration` to include smaller assemblies. Other content still uses the normal constructor path.
 
-The `Asset prediction` log shows missed requests and their wait time. `Asset timings` separates texture reading and decompression from queued time and main-thread upload work. These are summed CPU timings, not GPU execution times. Forge can group consecutive subscriptions to the same IL event when the earlier edits are verified and there is no active IL edit on the target.
+The `Asset prediction` log shows missed requests and their wait time. `Asset timings` separates texture reading and decompression from queued time and main-thread upload work. These are summed CPU timings, not GPU execution times.
+
+Forge identifies uninterrupted subscriptions to the same IL event. Flashpoint publishes each eligible group as one transaction, including when other mods already edit the method. Hooks keep their individual removal handles. In fixed mode the mixed-chain compiler runs after the live edits. Unsupported bodies use MonoMod. See `Hook transactions` in the client log for counts.
+
+Fixed mode remembers up to 256 numeric texture slots requested at world entry. It prepares those textures during the next launch of the same pack. During the first 120 world draws, the fixed-step loop can draw after four catch-up updates and keeps the unconsumed time for the next tick. This does not set a frame limit. `-frameprofile` also reports the peak number of updates between draws.
 
 ## Registration and entity diagnostics
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -8,34 +9,37 @@ using Mono.Cecil.Cil;
 using Terraria.ModLoader.Core;
 using System.Threading;
 using MonoMod.Cil;
+using MonoMod.Core;
 using MonoMod.RuntimeDetour;
 using Registry = System.Collections.Concurrent.ConcurrentDictionary<(System.Reflection.MethodBase, System.Delegate), MonoMod.RuntimeDetour.ILHook>;
 
 public static class HookBatch
 {
-    // Only verified adjacent subscriptions with no intervening calls to game code.
-    // A new build, a different delegate or a different target takes the normal path.
-    private static readonly Guid Calamity = new("7614607c-68d0-4303-b15c-f81f41595072");
-    private static readonly Guid Tempest = new("4eab4274-e65d-47e8-bcca-b88d1232f847");
+    private readonly record struct Edge(int Next, string Owner, string Target, bool Pure);
+    private static readonly ConditionalWeakTable<Assembly, Dictionary<int, Edge>> Plans = new();
     private sealed class Sequence
     {
         internal readonly List<ILHook> Hooks = new();
         internal Registry Endpoints;
-        internal Dictionary<int, (string Target, int Next)> Links;
         internal Module Module;
         internal int Next;
+        internal bool Pure = true;
+
+        internal void Discard()
+        {
+            foreach (var hook in Hooks) {
+                Endpoints.TryRemove(new KeyValuePair<(MethodBase, Delegate), ILHook>((hook.Method, hook.Manipulator), hook));
+                hook.Dispose();
+            }
+        }
     }
     [ThreadStatic] private static Sequence pending;
-    [ThreadStatic] private static bool staging;
-    [ThreadStatic] private static Queue<object> staged;
-    [ThreadStatic] private static object owner;
+    [ThreadStatic] private static Transaction active;
     private static int batches;
     public static int Count => Volatile.Read(ref batches);
 
-    private static readonly ConditionalWeakTable<Assembly, Dictionary<int, (string Target, int Next)>> Pairs = new();
-
-    // Each omitted rebuild would have invoked every preceding manipulator.
-    // Only the terminal callback may contain arbitrary code.
+    // Only a verified side-effect-free prefix on an empty chain can omit
+    // manipulator passes. All other prefixes omit just emission/publication.
     private static bool CursorOnly(MethodDefinition edit)
     {
         if (!edit.HasBody || edit.Body.HasExceptionHandlers) return false;
@@ -45,7 +49,7 @@ public static class HookBatch
                 case Code.Nop: case Code.Ldarg_0: case Code.Dup: case Code.Pop: case Code.Ret:
                 case Code.Ldloc_0: case Code.Stloc_0: break;
                 case Code.Ldsfld when op.Operand is FieldReference field && field.DeclaringType.Scope?.Name == "Mono.Cecil" &&
-                    field.DeclaringType.FullName == "Mono.Cecil.Cil.OpCodes": break;
+                    field.DeclaringType.FullName == "Mono.Cecil.Cil.OpCodes" && field.Name == "Nop": break;
                 case Code.Newobj when op.Operand is MethodReference ctor && ctor.DeclaringType.Scope?.Name == "MonoMod.Utils" &&
                     ctor.DeclaringType.FullName == typeof(ILCursor).FullName: break;
                 case Code.Callvirt: case Code.Call:
@@ -76,11 +80,19 @@ public static class HookBatch
     {
         if (first.Operand != second.Operand) return false;
         var op = first.Next;
-        if (op.OpCode == OpCodes.Ldsfld && op.Next?.OpCode == OpCodes.Dup && op.Next.Next?.Operand == second &&
-            op.Next.Next.OpCode.Code is Code.Brtrue or Code.Brtrue_S && op.Next.Next.Next?.OpCode == OpCodes.Pop && second.Previous.Operand == op.Operand)
+        var ctor = second.Previous;
+        if (op?.OpCode == OpCodes.Ldsfld) {
+            // Roslyn's static method-group cache. A different field or a type
+            // initializer could run user code between the two subscriptions.
+            if (op.Operand is not FieldDefinition { IsStatic: true } field || field.DeclaringType.Name != "<>O" ||
+                !field.DeclaringType.IsNestedPrivate || field.DeclaringType.HasMethods || op.Next?.OpCode != OpCodes.Dup ||
+                op.Next.Next?.Operand != second || op.Next.Next.OpCode.Code is not (Code.Brtrue or Code.Brtrue_S) ||
+                op.Next.Next.Next?.OpCode != OpCodes.Pop || second.Previous.OpCode != OpCodes.Stsfld || second.Previous.Operand != field)
+                return false;
             op = op.Next.Next.Next.Next;
-        return op?.OpCode == OpCodes.Ldnull && (op.Next.Next.Next == second || op.Next.Next.Next?.OpCode == OpCodes.Dup &&
-            op.Next.Next.Next.Next?.OpCode == OpCodes.Stsfld && op.Next.Next.Next.Next.Next == second);
+            ctor = ctor.Previous.Previous;
+        }
+        return ctor.OpCode == OpCodes.Newobj && op == ctor.Previous.Previous;
     }
 
     internal static void Compile(ModuleDefinition mod, TmodFile file, byte[] key)
@@ -92,83 +104,97 @@ public static class HookBatch
         }
         if (!hasEvents) return;
         var seen = new HashSet<MethodDefinition>();
-        var pairs = new Dictionary<MethodDefinition, (MethodDefinition Next, string Target)>();
+        var ambiguous = new HashSet<MethodDefinition>();
+        var links = new Dictionary<MethodDefinition, Edge>();
         foreach (var type in mod.GetTypes()) foreach (var method in type.Methods) {
-            if (!method.HasBody || method.Body.CodeSize < 17) continue;
+            if (!method.HasBody) continue;
             Instruction last = null;
             foreach (var op in method.Body.Instructions) {
-                if (Subscription(op) is not { } edit) continue;
-                if (!seen.Add(edit)) {
-                    pairs.Remove(edit);
-                    last = null;
-                    continue;
+                // A callback also passed to a helper or stored in a local is
+                // not proof of adjacency. Direct -= sites do not register it.
+                if (op.OpCode == OpCodes.Ldftn && op.Operand is MethodDefinition candidate && candidate.IsPrivate &&
+                    candidate.IsStatic && candidate.Parameters.Count == 1 && candidate.Parameters[0].ParameterType.FullName == "MonoMod.Cil.ILContext") {
+                    var use = op.Next?.Next;
+                    if (use?.OpCode == OpCodes.Dup && use.Next?.OpCode == OpCodes.Stsfld) use = use.Next.Next;
+                    if (use?.OpCode == OpCodes.Call && use.Operand is MethodReference remove && remove.DeclaringType.Scope?.Name == "TerrariaHooks" &&
+                        remove.Name.StartsWith("remove_", StringComparison.Ordinal)) continue;
+                    if (!seen.Add(candidate)) ambiguous.Add(candidate);
                 }
-                // Keep the existing pair format: an uninterrupted run is a chain of verified edges.
-                if (last != null && Adjacent(last, op) && Subscription(last) is { } prior && prior != edit && CursorOnly(prior))
-                    pairs[prior] = (edit, ((MethodReference)op.Operand).Name[4..]);
+                if (Subscription(op) is not { } edit) continue;
+                if (last != null && Adjacent(last, op) && Subscription(last) is { } prior && prior != edit) {
+                    var add = (MethodReference)op.Operand;
+                    string owner = add.DeclaringType.Namespace + "." + add.DeclaringType.Name[3..];
+                    links[prior] = new Edge(edit.MetadataToken.ToInt32(), owner, add.Name[4..], CursorOnly(prior));
+                }
                 last = op;
             }
         }
-        if (pairs.Count == 0) return;
+        if (links.Count == 0) return;
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
-        foreach (var (first, pair) in pairs) {
+        foreach (var (first, edge) in links) {
+            if (ambiguous.Contains(first)) continue;
             writer.Write(first.MetadataToken.ToInt32());
-            writer.Write(pair.Next.MetadataToken.ToInt32());
-            writer.Write(pair.Target);
+            writer.Write(edge.Next);
+            writer.Write(edge.Owner);
+            writer.Write(edge.Target);
+            writer.Write(edge.Pure);
         }
-        StartupCache.Current.Save(Forge.Slot(file) + ".pairs", stream.GetBuffer().AsSpan(0, (int)stream.Length), key);
+        StartupCache.Current.Save(Forge.Slot(file) + ".transactions", stream.GetBuffer().AsSpan(0, (int)stream.Length), key);
     }
 
     internal static void Bind(Assembly assembly, TmodFile file, byte[] key)
     {
-        var data = StartupCache.Current.Read(Forge.Slot(file) + ".pairs", 1 << 20, key);
+        var data = StartupCache.Current.Read(Forge.Slot(file) + ".transactions", 1 << 20, key);
         if (data == null) return;
         using var reader = new BinaryReader(new MemoryStream(data, false));
-        var map = new Dictionary<int, (string, int)>();
-        while (reader.BaseStream.Position < data.Length) {
-            int token = reader.ReadInt32();
-            int next = reader.ReadInt32();
-            map.Add(token, (reader.ReadString(), next));
-        }
-        Pairs.Add(assembly, map);
+        var map = new Dictionary<int, Edge>();
+        while (reader.BaseStream.Position < data.Length)
+            map.Add(reader.ReadInt32(), new Edge(reader.ReadInt32(), reader.ReadString(), reader.ReadString(), reader.ReadBoolean()));
+        Plans.Add(assembly, map);
     }
 
-    public static ILHook Register(MethodBase method, ILContext.Manipulator callback, Registry endpoints)
+    // Own the HookGen TryAdd too: even the terminal handle must be reserved
+    // before publication. A duplicate must never steal or leak a registration.
+    public static bool Register(MethodBase method, ILContext.Manipulator callback, Registry endpoints)
     {
-        if (pending != null) {
-            if (method == pending.Hooks[0].Method && callback.Target == null && callback.GetInvocationList().Length == 1 &&
-                callback.Method.Module == pending.Module && callback.Method.MetadataToken == pending.Next) {
-                var hook = new ILHook(method, callback, false);
-                pending.Hooks.Add(hook);
-                if (pending.Links != null && pending.Links.TryGetValue(pending.Next, out var edge) && edge.Target == method.Name)
-                    pending.Next = edge.Next;
-                else Flush();
-                return hook;
+        Dictionary<int, Edge> links = null;
+        bool eligible = active == null && LoadProfile.InCallback && callback is { Target: null } &&
+            method?.Module == typeof(Terraria.ModLoader.Mod).Module && !method.IsGenericMethod &&
+            method.DeclaringType is { IsGenericType: false } && DetourContext.Current == null &&
+            ReferenceEquals(DetourFactory.Current, DetourFactory.Default) && callback.Method.DeclaringType != null &&
+            Plans.TryGetValue(callback.Method.Module.Assembly, out links) && callback.GetInvocationList().Length == 1;
+        if (pending != null && (!eligible || pending.Endpoints != endpoints || method != pending.Hooks[0].Method ||
+            callback.Method.Module != pending.Module || callback.Method.MetadataToken != pending.Next)) Flush();
+
+        if (eligible) {
+            bool more = links.TryGetValue(callback.Method.MetadataToken, out var edge) &&
+                edge.Owner == method.DeclaringType.FullName && edge.Target == method.Name;
+            if (pending != null || more) {
+                var batch = pending ??= new Sequence { Module = callback.Method.Module, Endpoints = endpoints };
+                bool reserved = false;
+                try {
+                    var hook = new ILHook(method, callback, false);
+                    batch.Hooks.Add(hook);
+                    reserved = endpoints.TryAdd((method, callback), hook);
+                    if (!reserved) return false;
+                    if (more) {
+                        batch.Pure &= edge.Pure && !PackPrograms.Hooked(callback.Method);
+                        batch.Next = edge.Next;
+                    }
+                    else Flush();
+                    return true;
+                }
+                finally {
+                    if (!reserved) { pending = null; batch.Discard(); }
+                }
             }
-            Flush();
         }
-        if (LoadProfile.InCallback && staged == null && callback.Target == null && method.Module == typeof(Terraria.ModLoader.Mod).Module) {
-            var entry = callback.Method;
-            string next = null;
-            if (method.Name == "Damage" && entry.Name == "PreventVanillaWhipTagCrits" && entry.Module.ModuleVersionId == Calamity)
-                next = "VanillaBossResistChanges";
-            if (method.Name == "DoDraw" && entry.Name == "Main_DoDraw_WaterTargetReuse_IL" && entry.Module.ModuleVersionId == Tempest)
-                next = "Main_DoDraw_BackgroundTargetReuse_IL";
-            Dictionary<int, (string Target, int Next)> links = null;
-            int token = 0;
-            if (next != null)
-                token = entry.DeclaringType.GetMethod(next, BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public)?.MetadataToken ?? 0;
-            else if (Pairs.TryGetValue(entry.Module.Assembly, out links) && links.TryGetValue(entry.MetadataToken, out var pair) && method.Name == pair.Target)
-                token = pair.Next;
-            if (token != 0 && callback.GetInvocationList().Length == 1 && !DetourManager.GetDetourInfo(method).ILHooks.GetEnumerator().MoveNext()) {
-                var first = new ILHook(method, callback, false);
-                pending = new Sequence { Module = entry.Module, Next = token, Links = links, Endpoints = endpoints };
-                pending.Hooks.Add(first);
-                return first;
-            }
-        }
-        return new ILHook(method, callback);
+        if (endpoints.ContainsKey((method, callback))) return false;
+        var ordinary = new ILHook(method, callback);
+        if (endpoints.TryAdd((method, callback), ordinary)) return true;
+        ordinary.Dispose();
+        return false;
     }
 
     public static void Flush()
@@ -178,69 +204,182 @@ public static class HookBatch
         pending = null;
         try {
             if (batch.Hooks.Count == 1) batch.Hooks[0].Apply();
-            else Apply(batch.Hooks);
+            else Apply(batch.Hooks, batch.Pure);
         }
-        catch {
-            // HookGen already owns the earlier handles. Remove only these exact
-            // registrations so a failed subscription can be retried normally.
-            foreach (var hook in batch.Hooks) {
-                batch.Endpoints.TryRemove(new KeyValuePair<(MethodBase, Delegate), ILHook>((hook.Method, hook.Manipulator), hook));
-                hook.Dispose();
-            }
-            throw;
-        }
+        catch { batch.Discard(); throw; }
     }
 
     public static void ApplyPair(ILHook first, ILHook second)
     {
-        if (first == second || first.Method != second.Method || first.IsApplied || second.IsApplied || staged != null)
+        if (first == second || first.Method != second.Method || first.IsApplied || second.IsApplied || active != null)
             throw new ArgumentException("A batch requires two new hooks for one target");
-        Apply(new[] { first, second });
+        Apply(new[] { first, second }, true);
     }
 
-    // RuntimeDetour 25.3.2's ILHookInfo cores perform the normal checked graph
-    // operations without reacquiring the spin lock held across the whole run.
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "ApplyCore")]
     private static extern void ApplyCore(ILHookInfo hook);
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "UndoCore")]
     private static extern void UndoCore(ILHookInfo hook);
 
-    private static void Apply(IReadOnlyList<ILHook> hooks)
+    private static void Apply(IReadOnlyList<ILHook> hooks, bool pure)
     {
         var info = hooks[0].HookInfo.Method;
         using var held = info.WithLock();
-        // A competing install must never lose a callback to a skipped rebuild.
-        bool combine = !info.ILHooks.GetEnumerator().MoveNext();
-        if (combine) staged = new Queue<object>(hooks.Count - 1);
-        try {
-            for (int i = 0; i < hooks.Count; i++) {
-                staging = combine && i + 1 < hooks.Count;
-                ApplyCore(hooks[i].HookInfo);
+        for (int i = 0; i < hooks.Count; i++)
+            if (hooks[i].IsApplied || !hooks[i].IsValid) throw new InvalidOperationException("IL hook no longer available");
+        var transaction = new Transaction(info);
+        if (!transaction.Eligible(info, hooks)) {
+            try {
+                for (int i = 0; i < hooks.Count; i++) ApplyCore(hooks[i].HookInfo);
             }
-            if (staged != null && staged.Count != 0) throw new InvalidOperationException("Incomplete IL hook batch");
-            if (combine) Interlocked.Increment(ref batches);
+            catch {
+                for (int i = hooks.Count - 1; i >= 0; i--)
+                    if (hooks[i].IsApplied) UndoCore(hooks[i].HookInfo);
+                throw;
+            }
+            return;
         }
-        catch {
-            staging = false;
-            for (int i = hooks.Count - 1; i >= 0; i--)
-                if (hooks[i].IsApplied) UndoCore(hooks[i].HookInfo);
-            throw;
+        active = transaction;
+        try {
+            transaction.Commit(hooks, pure);
+            Interlocked.Increment(ref batches);
         }
-        finally { staging = false; staged = null; owner = null; }
+        finally { active = null; }
     }
 
-    // Called by the pinned RuntimeDetour build under its original detour lock.
+    // Invoked under the pinned RuntimeDetour lock, after graph insertion and
+    // PrepareEndOfChain. Nested edits must use their own ordinary IL pipeline.
     public static bool Stage(object state, object hook)
     {
-        if (!staging) return false;
-        staging = false;
-        owner = state;
-        staged.Enqueue(hook);
+        if (active == null || active.State != state || active.Expected != hook) return false;
+        active.Expected = null;
         return true;
     }
 
-    public static object TakeEvent(object state)
+    public static bool Transient(object state) => active != null && active.State == state && active.Intermediate;
+
+    // RuntimeDetour 25.3.2. Reuse its actual graph, pristine editable clone,
+    // manipulator traversal, native switch, context cleanup and event dispatcher.
+    // All access to the private state below is scoped to one MethodDetourInfo lock.
+    private sealed class Transaction
     {
-        return ReferenceEquals(state, owner) && staged != null && staged.TryDequeue(out var hook) ? hook : null;
+        private const BindingFlags Instance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        private static readonly FieldInfo StateField = typeof(MethodDetourInfo).GetField("state", Instance);
+        private static readonly Type StateType = StateField.FieldType;
+        private static readonly FieldInfo Root = StateType.GetField("detourList", Instance);
+        private static readonly FieldInfo End = StateType.GetField("EndOfChain", Instance);
+        private static readonly FieldInfo HasIL = Root.FieldType.GetField("HasILHook", Instance);
+        private static readonly FieldInfo Hook = typeof(ILHookInfo).GetField("hook", Instance);
+        private static readonly FieldInfo Detour = typeof(DetourInfo).GetField("detour", Instance);
+        private static readonly FieldInfo Factory = Hook.FieldType.BaseType.GetField("Factory", Instance);
+        private static readonly FieldInfo Data = Hook.FieldType.BaseType.GetField("ManagerData", Instance);
+        private static readonly FieldInfo Unconfigured = StateType.GetField("noConfigIlhooks", Instance);
+        private static readonly FieldInfo Version = StateType.GetField("ilhookVersion", Instance);
+        private static readonly Type Entry = Unconfigured.FieldType.GetGenericArguments()[0];
+        private static readonly FieldInfo Current = Entry.GetField("CurrentContext", Instance);
+        private static readonly FieldInfo Last = Entry.GetField("LastContext", Instance);
+        private static readonly FieldInfo Applied = Entry.GetField("IsApplied", Instance);
+        private static readonly MethodInvoker Rebuild = MethodInvoker.Create(StateType.GetMethod("UpdateEndOfChain", Instance));
+        private static readonly MethodInvoker Publish = MethodInvoker.Create(StateType.GetMethod("UpdateChain", Instance));
+        private static readonly MethodInvoker Clean = MethodInvoker.Create(StateType.GetMethod("CleanILContexts", Instance));
+        private static readonly MethodInvoker Notify = MethodInvoker.Create(StateType.GetMethod("InvokeILHookEvent", Instance));
+
+        internal readonly object State;
+        internal object Expected;
+        internal bool Intermediate;
+        private readonly object root;
+        private readonly List<object> entries = new();
+
+        internal Transaction(MethodDetourInfo info)
+        {
+            State = StateField.GetValue(info);
+            root = Root.GetValue(State);
+        }
+
+        private static bool Standard(object single) => ReferenceEquals(Factory.GetValue(single), DetourFactory.Default);
+
+        internal bool Eligible(MethodDetourInfo info, IReadOnlyList<ILHook> hooks)
+        {
+            var sync = Root.FieldType.GetField("syncDetour", Instance).GetValue(root);
+            if (sync is ICoreDetourWithClone || sync != null && sync.GetType().Assembly != typeof(DetourFactory).Assembly) return false;
+            for (int i = 0; i < hooks.Count; i++)
+                if (hooks[i].Config != null || !Standard(Hook.GetValue(hooks[i].HookInfo))) return false;
+            foreach (var detour in info.Detours)
+                if (!Standard(Detour.GetValue(detour))) return false;
+            foreach (var hook in info.ILHooks) {
+                var single = Hook.GetValue(hook);
+                if (!Standard(single)) return false;
+                object data = Data.GetValue(single);
+                if (!Entry.IsInstanceOfType(data)) {
+                    var node = data.GetType().GetField("ListNode", Instance).GetValue(data);
+                    data = node.GetType().GetField("ChainNode", Instance).GetValue(node);
+                }
+                entries.Add(data);
+            }
+            return true;
+        }
+
+        private void Event(ILHook hook, string name) => Notify.Invoke(State,
+            typeof(DetourManager).GetField(name, BindingFlags.Static | BindingFlags.NonPublic).GetValue(null),
+            StateType.GetField(name, Instance).GetValue(State), Hook.GetValue(hook.HookInfo));
+
+        internal void Commit(IReadOnlyList<ILHook> hooks, bool pure)
+        {
+            int prior = entries.Count, notified = 0;
+            bool publishing = false;
+            object[] publication = { DetourFactory.Default, false }; // UpdateChain's second argument is byref.
+            object original = null, hadIL = HasIL.GetValue(root);
+            var transient = pure && prior == 0 ? null : new List<ILContext>(prior + hooks.Count - 1);
+            try {
+                for (int i = 0; i < hooks.Count; i++) {
+                    var info = hooks[i].HookInfo;
+                    var single = Expected = Hook.GetValue(info);
+                    ApplyCore(info);
+                    if (Expected != null) throw new InvalidOperationException("Missing IL hook stage");
+                    entries.Add(Data.GetValue(single));
+                    if (i == 0) original = End.GetValue(State);
+                    bool last = i + 1 == hooks.Count;
+                    if (!last && transient == null) continue;
+                    Intermediate = !last;
+                    try { Rebuild.Invoke(State); }
+                    finally { Intermediate = false; }
+                    if (last) {
+                        publishing = true;
+                        Publish.Invoke(State, publication.AsSpan());
+                    }
+                    if (transient == null) continue;
+                    // LastContext still backs the installed chain. Only retire
+                    // scratch contexts after the next pass has replaced them.
+                    foreach (var context in transient) context.Dispose();
+                    transient.Clear();
+                    if (!last) foreach (var entry in entries) transient.Add((ILContext)Current.GetValue(entry));
+                }
+                while (notified < hooks.Count) Event(hooks[notified++], "ILHookApplied");
+                Clean.Invoke(State);
+            }
+            catch {
+                // Never replay a failed callback while undoing an unpublished
+                // prefix. Only unconfigured entries we appended belong to us.
+                var list = (IList)Unconfigured.GetValue(State);
+                for (int i = entries.Count - 1; i >= prior; i--) {
+                    list.Remove(entries[i]);
+                    Applied.SetValue(entries[i], false);
+                    Data.SetValue(Hook.GetValue(hooks[i - prior].HookInfo), null);
+                }
+                if (entries.Count > prior) Version.SetValue(State, (int)Version.GetValue(State) + 1);
+                HasIL.SetValue(root, hadIL);
+                if (original != null) End.SetValue(State, original);
+                if (publishing) Publish.Invoke(State, publication.AsSpan());
+                foreach (var entry in entries) {
+                    var context = (ILContext)Current.GetValue(entry);
+                    var saved = (ILContext)Last.GetValue(entry);
+                    Current.SetValue(entry, saved);
+                    if (context != saved) context?.Dispose();
+                }
+                if (transient != null) foreach (var context in transient) context.Dispose();
+                while (notified > 0) Event(hooks[--notified], "ILHookUndone");
+                throw;
+            }
+        }
     }
 }

@@ -782,11 +782,12 @@ static class Check
         using (var prior = new ILHook(target, _ => visits++)) {
             try {
                 LoadProfile.Callback(Subscribe, mod);
-                if (visits != 4 || HookBatch.Count != before + 1) throw new Exception("Skipped an existing IL manipulator");
+                if (visits != 4 || HookBatch.Count != before + 2) throw new Exception("Skipped an existing IL manipulator");
             }
             finally { RemoveEdits(); }
         }
         if (direction(false) != -1) throw new Exception("Batched event remained after removal");
+        CheckHookTransactions(mod);
         Console.WriteLine("Verified registration order, live filters, custom dispatch, alias lookup, replay IDs, entity links and adaptive JIT");
     }
 
@@ -1546,6 +1547,296 @@ static class Check
     [MethodImpl(MethodImplOptions.NoInlining)]
     static int BatchTarget() => 7;
 
+    static int mixedFinally;
+    static int MixedSample(int value)
+    {
+        var pair = new KeyValuePair<string, int>("sample", value);
+        try {
+            switch (pair.Value) {
+                case 0: return 33;
+                case 1: return pair.Key.Length;
+                case 2: throw new InvalidOperationException("caught");
+                case 3: return -4;
+                case 4: return 105;
+                default: return value < 0 ? -100 : value + 7;
+            }
+        }
+        catch (InvalidOperationException ex) { return -ex.Message.Length; }
+        finally { mixedFinally++; }
+    }
+
+    static void CheckMixedCompiler()
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var compile = typeof(Registrar).Assembly.GetType("MixedCompiler").GetMethod("Compile", hidden)
+            .CreateDelegate<Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo>>();
+        using var source = new MonoMod.Utils.DynamicMethodDefinition(typeof(Check).GetMethod(nameof(MixedSample), hidden));
+        using var body = new MonoMod.Utils.DynamicMethodDefinition(source);
+        using var first = new ILContext(body.Definition);
+        using var second = new ILContext(body.Definition);
+        int bias = 0, calls = 0;
+        first.Invoke(context => {
+            var cursor = new ILCursor(context);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+            cursor.EmitDelegate<Func<int, int>>(n => { calls++; return n + bias; });
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Starg, context.Method.Parameters[0]);
+        });
+        using var tail = new MonoMod.Utils.DynamicMethodDefinition("Scale", typeof(int), new[] { typeof(int) });
+        var il = tail.GetILProcessor();
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_3);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Mul);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        var scale = tail.Generate();
+        second.Invoke(context => {
+            var cursor = new ILCursor(context);
+            cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Call, scale);
+        });
+        var fast = (compile(body) ?? throw new Exception("Mixed IL sample fell back")).CreateDelegate<Func<int, int>>();
+        var stock = body.Generate().CreateDelegate<Func<int, int>>();
+        for (int i = -1; i <= 5; i++) {
+            bias = i;
+            int expected = MixedSample(i) * 3;
+            int before = mixedFinally;
+            calls = 0;
+            if (fast(0) != expected || stock(0) != expected || calls != 2 || mixedFinally != before + 2)
+                throw new Exception("Mixed IL changed a switch, catch, finally or live delegate");
+        }
+
+        using var branches = new MonoMod.Utils.DynamicMethodDefinition("Wide", typeof(int), new[] { typeof(bool) });
+        il = branches.GetILProcessor();
+        var one = il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1);
+        var jump = il.Create(Mono.Cecil.Cil.OpCodes.Brtrue_S, one);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+        il.Append(jump);
+        for (int i = 0; i < 150; ++i) il.Emit(Mono.Cecil.Cil.OpCodes.Nop);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_0);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        il.Append(one);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        var branch = (compile(branches) ?? throw new Exception("Short branch widening fell back")).CreateDelegate<Func<bool, int>>();
+        if (branch(false) != 0 || branch(true) != 1) throw new Exception("Mixed IL truncated a branch");
+        jump.Operand = il.Create(Mono.Cecil.Cil.OpCodes.Nop);
+        if (compile(branches) != null) throw new Exception("Detached branch target accepted");
+        jump.Operand = one;
+        one.OpCode = Mono.Cecil.Cil.OpCodes.Ldstr;
+        one.Operand = 1;
+        if (compile(branches) != null) throw new Exception("Malformed operand accepted");
+
+        // A mod can replace an existing instruction's opcode without clearing
+        // its operand. Only the backward edge reaches the nonempty block.
+        using var loop = new MonoMod.Utils.DynamicMethodDefinition("BackEdge", typeof(int), Type.EmptyTypes);
+        il = loop.GetILProcessor();
+        var load = il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4, 12);
+        load.OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4_6;
+        var add = il.Create(Mono.Cecil.Cil.OpCodes.Add);
+        var stale = il.Create(Mono.Cecil.Cil.OpCodes.Br, add);
+        stale.OpCode = Mono.Cecil.Cil.OpCodes.Nop;
+        il.Append(load);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Br, stale);
+        il.Append(add);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        il.Append(stale);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_1);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Br, add);
+        var result = compile(loop)?.CreateDelegate<Func<int>>();
+        if (result == null || result() != 7 || loop.Generate().CreateDelegate<Func<int>>()() != 7)
+            throw new Exception("Mixed compiler changed a live backward branch or stale operand");
+
+        foreach (var target in new[] { typeof(Terraria.Player).GetMethod("Update", new[] { typeof(int) }),
+            typeof(Terraria.Main).GetMethod("DoDraw", BindingFlags.NonPublic | BindingFlags.Instance) }) {
+            using var original = new MonoMod.Utils.DynamicMethodDefinition(target);
+            using var copy = new MonoMod.Utils.DynamicMethodDefinition(original);
+            using var edit = new ILContext(copy.Definition);
+            edit.Invoke(context => new ILCursor(context).EmitDelegate<Action>(() => calls++));
+            if (compile(copy) == null) throw new Exception("Mixed IL fell back for " + target);
+        }
+    }
+
+    static void CheckWorldEntry()
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var remaining = typeof(WorldEntry).GetField("remaining", hidden);
+        var valid = typeof(WorldEntry).GetMethod("Valid", hidden).CreateDelegate<Func<int, bool>>();
+        if (!valid(0) || !valid((2 << 16) | (Terraria.ID.NPCID.Count - 1)) || valid(-1) ||
+            valid((2 << 16) + Terraria.ID.NPCID.Count) || valid(6 << 16)) throw new Exception("Invalid entry texture selection");
+        var menu = Terraria.Main.gameMenu;
+        try {
+            Terraria.Main.gameMenu = false;
+            if (WorldEntry.Yield(30)) throw new Exception("Changed normal simulation loop");
+            remaining.SetValue(null, 120);
+            int debt = 30, draws = 0, ticks = 0;
+            while (debt > 0) {
+                int updates = 0;
+                do { updates++; ticks++; debt--; } while (debt > 0 && !WorldEntry.Yield(updates));
+                if (updates > 4) throw new Exception("Catch-up burst blocked rendering");
+                draws++;
+            }
+            if (ticks != 30 || draws != 8) throw new Exception("Lost catch-up work");
+            Terraria.Main.gameMenu = true;
+            if (WorldEntry.Yield(30)) throw new Exception("Changed loading loop");
+        }
+        finally { remaining.SetValue(null, 0); Terraria.Main.gameMenu = menu; }
+    }
+
+
+
+    static string transactionVisits;
+    static bool failMiddle;
+    static int retiredPrefixes;
+    static Action insideTransaction;
+
+    static void LivePrefix(ILContext context)
+    {
+        transactionVisits += "A";
+        context.OnDispose += () => retiredPrefixes++;
+        insideTransaction?.Invoke();
+        var cursor = new ILCursor(context);
+        cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+        cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_1).Emit(Mono.Cecil.Cil.OpCodes.Add);
+    }
+
+    static void LiveMiddle(ILContext context)
+    {
+        transactionVisits += "B";
+        if (failMiddle) throw new InvalidDataException("intermediate edit");
+        var cursor = new ILCursor(context);
+        cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+        cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_2).Emit(Mono.Cecil.Cil.OpCodes.Mul);
+    }
+
+    static void LiveLast(ILContext context)
+    {
+        transactionVisits += "C";
+        var cursor = new ILCursor(context);
+        cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+        cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_3).Emit(Mono.Cecil.Cil.OpCodes.Add);
+    }
+
+    static void SubscribeLive(Mod mod)
+    {
+        Terraria.IL_Utils.ToDirectionInt += LivePrefix;
+        Terraria.IL_Utils.ToDirectionInt += LiveMiddle;
+        Terraria.IL_Utils.ToDirectionInt += LiveLast;
+    }
+
+    static void SeparatedFirst(ILContext context) => transactionVisits += "X";
+    static void SeparatedLast(ILContext context) => transactionVisits += "Y";
+    static void SubscribeSeparated(Mod mod)
+    {
+        Terraria.IL_Utils.ToDirectionInt += SeparatedFirst;
+        if (transactionVisits != "X") throw new Exception("Deferred a nonadjacent subscription");
+        Terraria.IL_Utils.ToDirectionInt += SeparatedLast;
+    }
+
+    sealed class TransactionFactory : MonoMod.Core.IDetourFactory
+    {
+        public bool SupportsNativeDetourOrigEntrypoint => MonoMod.Core.DetourFactory.Default.SupportsNativeDetourOrigEntrypoint;
+        public MonoMod.Core.ICoreDetour CreateDetour(MonoMod.Core.CreateDetourRequest request) =>
+            MonoMod.Core.DetourFactory.Default.CreateDetour(request);
+        public MonoMod.Core.ICoreNativeDetour CreateNativeDetour(MonoMod.Core.CreateNativeDetourRequest request) =>
+            MonoMod.Core.DetourFactory.Default.CreateNativeDetour(request);
+    }
+
+    static void CheckHookTransactions(Mod mod)
+    {
+        var target = typeof(Terraria.Utils).GetMethod("ToDirectionInt", new[] { typeof(bool) });
+        var direction = target.CreateDelegate<Func<bool, int>>();
+        var info = DetourManager.GetDetourInfo(target);
+        var hooks = StartupCache.Current.Hooks;
+        int before = HookBatch.Count, bias = 10;
+        transactionVisits = "";
+        try {
+            LoadProfile.Callback(SubscribeSeparated, mod);
+            if (transactionVisits != "XXY" || before != HookBatch.Count) throw new Exception("Batched across an observation");
+        }
+        finally {
+            Terraria.IL_Utils.ToDirectionInt -= SeparatedLast;
+            Terraria.IL_Utils.ToDirectionInt -= SeparatedFirst;
+        }
+        using var prior = new ILHook(target, context => {
+            transactionVisits += "P";
+            var cursor = new ILCursor(context);
+            cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+            cursor.EmitDelegate<Func<int, int>>(value => value + bias);
+        }, new DetourConfig("configured prior"));
+        string events = "";
+        bool rejectEvent = false;
+        void Applied(ILHookInfo hook) {
+            if (hook.Method != info) return;
+            events += hook.ManipulatorMethod.Name;
+            if (rejectEvent) throw new InvalidDataException("event rejected");
+        }
+        void Local(ILHookInfo hook) => events += ".";
+        void Remove() {
+            Terraria.IL_Utils.ToDirectionInt -= LiveLast;
+            Terraria.IL_Utils.ToDirectionInt -= LiveMiddle;
+            Terraria.IL_Utils.ToDirectionInt -= LivePrefix;
+        }
+        ILHook nested = null;
+        DetourManager.ILHookApplied += Applied;
+        info.ILHookApplied += Local;
+        try {
+            int updates = hooks.ChainUpdates;
+            transactionVisits = "";
+            retiredPrefixes = 0;
+            failMiddle = true;
+            try { LoadProfile.Callback(SubscribeLive, mod); throw new Exception("Intermediate failure hidden"); }
+            catch (InvalidDataException) { }
+            finally { failMiddle = false; }
+            if (transactionVisits != "PAPAB" || retiredPrefixes != 2 || events != "" || direction(false) != 9 ||
+                hooks.ChainUpdates != updates || HookBatch.Count != before)
+                throw new Exception("Intermediate failure replayed or published an edit or lost prior references");
+
+            rejectEvent = true;
+            try { LoadProfile.Callback(SubscribeLive, mod); throw new Exception("Notification failure hidden"); }
+            catch (InvalidDataException) { }
+            finally { rejectEvent = false; }
+            if (events != nameof(LivePrefix) || direction(false) != 9 || HookBatch.Count != before)
+                throw new Exception("Notification rollback lost prior chain");
+
+            events = transactionVisits = "";
+            retiredPrefixes = 0;
+            updates = hooks.ChainUpdates;
+            int rebuilds = hooks.Rebuilds;
+            insideTransaction = () => {
+                if (direction(false) != 9) throw new Exception("Transaction published a partial chain");
+                nested ??= new ILHook(typeof(Check).GetMethod(nameof(BatchTarget), BindingFlags.NonPublic | BindingFlags.Static), context => {
+                    var cursor = new ILCursor(context);
+                    cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+                    cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_1).Emit(Mono.Cecil.Cil.OpCodes.Add);
+                });
+                if (BatchTarget() != 8) throw new Exception("Nested IL hook was staged into the outer transaction");
+            };
+            LoadProfile.Callback(SubscribeLive, mod);
+            insideTransaction = null;
+            if (transactionVisits != "PAPABPABC" || retiredPrefixes != 2 || direction(false) != 23 ||
+                events != "LivePrefix.LiveMiddle.LiveLast." || HookBatch.Count != before + 1 ||
+                hooks.Rebuilds != rebuilds + 2 || hooks.ChainUpdates != updates + 2)
+                throw new Exception("Mixed transaction changed callback order, context ownership, publication count or events");
+            Terraria.IL_Utils.ToDirectionInt -= LiveMiddle;
+            if (direction(false) != 13) throw new Exception("Could not undo the middle edit");
+            Terraria.IL_Utils.ToDirectionInt -= LivePrefix;
+            try { LoadProfile.Callback(SubscribeLive, mod); throw new Exception("Duplicate terminal subscription accepted"); }
+            catch (ArgumentException) { }
+            if (direction(false) != 12) throw new Exception("Duplicate subscription stole the existing endpoint");
+            Remove();
+            updates = hooks.ChainUpdates;
+            using (new DetourFactoryContext(new TransactionFactory()).Use()) LoadProfile.Callback(SubscribeLive, mod);
+            if (HookBatch.Count != before + 1 || hooks.ChainUpdates != updates + 3 || direction(false) != 23)
+                throw new Exception("Custom factory bypassed or claimed a stale endpoint");
+        }
+        finally {
+            insideTransaction = null;
+            info.ILHookApplied -= Local;
+            DetourManager.ILHookApplied -= Applied;
+            nested?.Dispose();
+            Remove();
+        }
+        if (direction(false) != 9 || BatchTarget() != 7) throw new Exception("Transaction undo leaked a live hook");
+    }
+
     static void CheckHookBatch()
     {
         var target = typeof(Check).GetMethod(nameof(BatchTarget), BindingFlags.NonPublic | BindingFlags.Static);
@@ -2088,6 +2379,8 @@ static class Check
             CheckMedia();
             CheckDaybreak();
             CheckHookBatch();
+            CheckMixedCompiler();
+            CheckWorldEntry();
             CheckHookPreparation();
             PackChecks.Run();
             CheckOrderedPrograms();

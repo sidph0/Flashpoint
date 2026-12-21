@@ -78,6 +78,21 @@ public static class ResourcePlan
             if (waitMs >= 100) Prefetch(mod, file);
         }
         if (mod.RootContentSource is not TModContentSource) return;
+        // Recipe Browser enumerates NPC defaults during the first world tick.
+        // Fargo asks synchronously for recolors then; queue the textures only,
+        // leaving its mode/config tests and sprite-table changes at the live call.
+        if (mod.Name == "FargowiltasSouls" && cache.AssetBudget >= 64 << 20) {
+            const string folder = "Assets/Textures/EModeResprites/";
+            int budget = 64 << 20;
+            foreach (var entry in AssetIndex.For(file).Textures) {
+                if (entry.Length > budget || !entry.Name.StartsWith(folder, StringComparison.Ordinal)) continue;
+                string name = entry.Name[..^7];
+                if (name.AsSpan(folder.Length).StartsWith("Gore_") || !Presentation.IsRootAsset(mod, name)) continue;
+                mod.Assets.Request<Texture2D>(name, AssetRequestMode.AsyncLoad);
+                budget -= entry.Length;
+            }
+            FastLoad.Mark($"Queued {(64 << 20) - budget} bytes of first-world recolors");
+        }
         var data = cache.Read(Forge.Slot(file) + ".demand", 4 << 20, Forge.Key(file));
         if (data == null || data.Length == 0) return;
         var byToken = AssemblyManager.GetLoadableTypes(mod.Code).ToDictionary(t => t.MetadataToken);

@@ -3,6 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using MonoMod.Cil;
@@ -80,7 +81,26 @@ public static class HookPlan
             Plans.Add(assembly, new Plan(edit, capture, BitConverter.ToInt32(bytes, 8)));
     }
 
-    public static MethodInfo GenerateApplied(MonoMod.Utils.DynamicMethodDefinition body) => CalamityPlan.Generate(body);
+    private static int mixed, fallback;
+
+    public static MethodInfo GenerateApplied(MonoMod.Utils.DynamicMethodDefinition body, int edits, MethodBase target)
+    {
+        if (edits < 2 || !FixedPack.Active() || StartupCache.Current?.Hooks == null) return CalamityPlan.Generate(body);
+        // All callbacks have run on this exact body. The compiler binds their
+        // live operands, including this process's captures and delegate cells.
+        var compiled = MixedCompiler.Compile(body);
+        if (compiled == null) Interlocked.Increment(ref fallback);
+        else Interlocked.Increment(ref mixed);
+        if (LoadProfile.Audit)
+            FastLoad.Mark($"Mixed IL {(compiled == null ? "fallback" : "compiled")}: {target.DeclaringType?.FullName}.{target.Name} ({edits} edits)");
+        return compiled ?? body.Generate();
+    }
+
+    internal static void Finish()
+    {
+        FastLoad.Mark($"Hook transactions: {HookBatch.Count} committed; mixed IL: {mixed} compiled, {fallback} stock fallbacks");
+        mixed = fallback = 0;
+    }
     public static MonoMod.Utils.DynamicMethodDefinition Editable(MonoMod.Utils.DynamicMethodDefinition source, object state) =>
         CalamityPlan.Editable(source, state);
 

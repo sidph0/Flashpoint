@@ -47,7 +47,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan','CriticalPath','ContentDatabase','Presentation','Snapshot') { "$PSScriptRoot\$name.cs" }
+$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','MixedCompiler','WorldEntry','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan','CriticalPath','ContentDatabase','Presentation','Snapshot') { "$PSScriptRoot\$name.cs" }
 $sources += foreach ($name in 'Replay','FactoryCompiler','GlobalPlan','Ingredients') { "$PSScriptRoot\$name.cs" }
 $sources += "$PSScriptRoot\AudioReplay.cs", "$PSScriptRoot\FontPreparation.cs", "$PSScriptRoot\WorkshopPages.cs"
 $refs += "$steam\Libraries\steamworks.net.anycpu\2025.162.4\lib\net8.0\Steamworks.NET.dll"
@@ -205,6 +205,19 @@ try {
             $il.Remove($move)
             $il.InsertBefore($inflate, $move)
         }
+        # Yield between fixed updates only while entering a world. The original
+        # Tick loop retains all unconsumed accumulatedElapsedTime on this edge.
+        $tick = One ($fna.GetType('Microsoft.Xna.Framework.Game').Methods | Where-Object Name -eq Tick)
+        $again = One ($tick.Body.Instructions | Where-Object { $_.Previous.Operand.Name -eq 'op_GreaterThanOrEqual' -and $_.OpCode.Code -eq 'Brtrue_S' })
+        $il = $tick.Body.GetILProcessor()
+        $body = $again.Operand
+        $exit = $again.Next
+        if ($body.Offset -ne 0xbf -or $tick.Body.Variables[1].VariableType.FullName -ne 'System.Int32') { throw 'Unexpected FNA Tick loop' }
+        $again.OpCode = [OpCodes]::Brfalse_S
+        $again.Operand = $exit
+        $il.InsertBefore($exit, $il.Create([OpCodes]::Ldloc_1))
+        $il.InsertBefore($exit, $il.Create([OpCodes]::Call, $fna.ImportReference((One ($helper.GetType('WorldEntry').Methods | Where-Object Name -eq Yield)))))
+        $il.InsertBefore($exit, $il.Create([OpCodes]::Brfalse, $body))
         $fna.Write("$client\$fnaPath")
     } finally { $fna.Dispose() }
 
@@ -300,37 +313,22 @@ try {
         $il.InsertBefore($create, $il.Create([OpCodes]::Ldsfld, $endpoints))
         $create.OpCode = [OpCodes]::Call
         $create.Operand = BatchHook Register
+        # Register reserves endpoint ownership before a transaction can publish.
+        if ($create.Next.Operand.Name -ne 'TryAdd' -or $modify.Body.Instructions[3].OpCode.Code -ne 'Newobj') { throw 'Changed HookGen registry' }
+        foreach ($op in @($modify.Body.Instructions[0..3]) + @($create.Next)) {
+            $op.OpCode = [OpCodes]::Nop
+            $op.Operand = $null
+        }
         $state = $rt.GetType('MonoMod.RuntimeDetour.DetourManager/ManagedDetourState')
         $add = One ($state.Methods | Where-Object Name -eq AddILHook)
         $il = $add.Body.GetILProcessor()
         $rebuild = (One ($add.Body.Instructions | Where-Object { $_.Operand.Name -eq 'PrepareEndOfChain' })).Next
-        $notify = (One ($add.Body.ExceptionHandlers | Where-Object HandlerType -eq Finally)).HandlerEnd
         $return = $add.Body.Instructions[-1]
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Ldarg_0))
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Ldarg_1))
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Call, (BatchHook Stage)))
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Brfalse_S, $rebuild))
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Leave, $return))
-        # Every entry keeps its own undo handle. Drain all earlier notifications
-        # in order at the original notification site after successful compilation.
-        $previous = [VariableDefinition]::new($add.Parameters[0].ParameterType)
-        $add.Body.Variables.Add($previous)
-        $event = One ($add.Body.Instructions | Where-Object { $_.Operand.Name -eq 'InvokeILHookEvent' })
-        $next = $notify.Next
-        $il.InsertBefore($next, $il.Create([OpCodes]::Call, (BatchHook TakeEvent)))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Castclass, $previous.VariableType))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Stloc, $previous))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $previous))
-        $normal = $il.Create([OpCodes]::Ldarg_0)
-        $il.InsertBefore($next, $il.Create([OpCodes]::Brfalse_S, $normal))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Ldsfld, $next.Operand))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Ldfld, $event.Previous.Previous.Operand))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $previous))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Call, $event.Operand))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Br_S, $notify))
-        $il.InsertBefore($next, $normal)
         $rootNode = $rt.GetType('MonoMod.RuntimeDetour.DetourManager/RootManagedChainNode')
         $prepare = One ($rootNode.Methods | Where-Object Name -eq PrepareDetour)
         $clone = One ($prepare.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::.ctor(System.Reflection.MethodBase)' })
@@ -374,6 +372,29 @@ try {
         $il.InsertBefore($missing, $il.Create([OpCodes]::Call, $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Materialize)))))
         $il.InsertBefore($missing, $il.Create([OpCodes]::Brtrue_S, $hasIL))
         $emit = One ($update.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::Generate()' })
+        # Count callbacks actually applied, including configured detours. Never
+        # infer the mixed chain from mod names, method names or the prior launch.
+        $edits = [VariableDefinition]::new($rt.TypeSystem.Int32)
+        $update.Body.Variables.Add($edits)
+        $update.Body.InitLocals = $true
+        foreach ($invoke in @($update.Body.Instructions | Where-Object { $_.Operand.Name -eq 'InvokeManipulator' })) {
+            $nextOp = $invoke.Next
+            $il.InsertBefore($nextOp, $il.Create([OpCodes]::Ldloc, $edits))
+            $il.InsertBefore($nextOp, $il.Create([OpCodes]::Ldc_I4_1))
+            $il.InsertBefore($nextOp, $il.Create([OpCodes]::Add))
+            $il.InsertBefore($nextOp, $il.Create([OpCodes]::Stloc, $edits))
+        }
+        if ($emit.Previous.OpCode -ne [OpCodes]::Ldloc_0) { throw 'Unexpected editable body' }
+        $emit.Previous.OpCode = [OpCodes]::Ldarg_0
+        $publish = $il.Create([OpCodes]::Ldloc_0)
+        $transientReturn = $il.Create([OpCodes]::Ret)
+        $il.InsertBefore($emit, $il.Create([OpCodes]::Call, (BatchHook Transient)))
+        $il.InsertBefore($emit, $il.Create([OpCodes]::Brfalse_S, $publish))
+        $il.InsertBefore($emit, $il.Create([OpCodes]::Leave, $transientReturn))
+        $il.InsertBefore($emit, $publish)
+        $il.InsertBefore($emit, $il.Create([OpCodes]::Ldloc, $edits))
+        $il.InsertBefore($emit, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($emit, $il.Create([OpCodes]::Ldfld, $source))
         $emit.OpCode = [OpCodes]::Call
         $emit.Operand = $rt.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq GenerateApplied)))
         $copy = One ($update.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::.ctor(MonoMod.Utils.DynamicMethodDefinition)' })
@@ -414,6 +435,7 @@ try {
         TimeDetour $add Manip
         TimeDetour (One ($state.Methods | Where-Object Name -eq AddDetour)) PublicTarget
         TimeDetour $update
+        $update.Body.GetILProcessor().Append($transientReturn)
         TimeDetour (One ($state.Methods | Where-Object Name -eq UpdateChain))
         $rt.Write("$client\$detour", [WriterParameters]@{WriteSymbols=$true})
     } finally { $rt.Dispose() }
@@ -604,6 +626,23 @@ try {
     $graphics = One ($main.Methods | Where-Object Name -eq LoadContent)
     $il = $graphics.Body.GetILProcessor()
     $il.InsertBefore($graphics.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook BeginDiscovery Startup)))
+    # Keep the stock lazy loaders and their original state checks. Only an
+    # actual texture miss during first use should enter the next launch plan.
+    $kind = 0
+    foreach ($fn in 'LoadTiles','LoadWall','LoadNPC','LoadItem','LoadBackground','LoadProjectile') {
+        $lazy = One ($main.Methods | Where-Object Name -eq $fn)
+        $il = $lazy.Body.GetILProcessor()
+        $request = One ($lazy.Body.Instructions | Where-Object { $_.Operand.Name -eq 'Assets' })
+        $il.InsertBefore($request, $il.Create([OpCodes]::Ldc_I4, [int]$kind))
+        $il.InsertBefore($request, $il.Create([OpCodes]::Ldarg_1))
+        $il.InsertBefore($request, $il.Create([OpCodes]::Call, (Hook Miss WorldEntry)))
+        $kind++
+        foreach ($op in $lazy.Body.Instructions) {
+            if ($op.OpCode.OperandType -eq 'ShortInlineBrTarget') {
+                $op.OpCode = [OpCodes].GetField($op.OpCode.Code.ToString().Replace('_S','')).GetValue($null)
+            }
+        }
+    }
     foreach ($fn in 'Update','Draw') {
         $frame = One ($main.Methods | Where-Object Name -eq $fn)
         $il = $frame.Body.GetILProcessor()
@@ -1252,6 +1291,8 @@ try {
     $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook EnterWorld ServerProfiles)))
     $il.InsertBefore($ret, $il.Create([OpCodes]::Ldarg_0))
     $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook EnterWorld Presentation)))
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook Enter WorldEntry)))
     $npcDefaults = One ($engine.GetType('Terraria.ModLoader.NPCLoader').Methods | Where-Object Name -eq SetDefaults)
     $il = $npcDefaults.Body.GetILProcessor()
     foreach ($exit in @($npcDefaults.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })) {
