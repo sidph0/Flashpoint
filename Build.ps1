@@ -21,14 +21,14 @@ $cecil = "$steam\Libraries\mono.cecil\0.11.6\lib\netstandard2.0\Mono.Cecil.dll"
 $log = "$steam\Libraries\log4net\2.0.8.0\log4net.dll"
 Add-Type -Path $cecil
 
-function Compile($name, $target, $out, $refs) {
+function Compile($name, $target, $out, $refs, $extra = @()) {
     $argsList = foreach ($ref in $refs) { "-r:$ref" }
-    & "$env:ProgramFiles\dotnet\dotnet.exe" $compiler -nologo -noconfig -nostdlib -optimize+ -warnaserror+ "-target:$target" "-out:$out" @argsList "$PSScriptRoot\$name.cs"
+    & "$env:ProgramFiles\dotnet\dotnet.exe" $compiler -nologo -noconfig -nostdlib -optimize+ -warnaserror+ "-target:$target" "-out:$out" @argsList "$PSScriptRoot\$name.cs" @extra
     if ($LASTEXITCODE) { throw "Compilation failed: $name" }
 }
 
 $refs = foreach ($lib in 'System.Private.CoreLib','System.Runtime','System.Threading.Tasks.Parallel','System.Threading','System.Console','System.Linq','System.Collections','System.Runtime.Loader','mscorlib','netstandard') { "$runtime\$lib.dll" }
-$refs += $original, $log
+$refs += $original, $log, "$runtime\System.Security.Cryptography.dll", "$runtime\System.Text.Json.dll", "$steam\Libraries\FNA\1.0.0\FNA.dll", "$steam\Libraries\ReLogic\1.0.0\ReLogic.dll"
 if ($client -eq $steam -or ((Test-Path $client -PathType Container) -and (Get-Item $client).LinkType)) {
     throw 'Client must be a separate local folder, not the Steam installation or a link.'
 }
@@ -38,7 +38,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-Compile FastLoad library "$client\FastLoad.dll" $refs
+Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs")
 
 # Keep tML's assembly identity, mod filters, validation, order and exception handling.
 $resolver = [DefaultAssemblyResolver]::new()
@@ -47,7 +47,7 @@ $resolver.AddSearchDirectory($steam)
 Get-ChildItem "$steam\Libraries" -Filter *.dll -Recurse | Select-Object -ExpandProperty DirectoryName -Unique | ForEach-Object { $resolver.AddSearchDirectory($_) }
 $engine = [ModuleDefinition]::ReadModule($original, [ReaderParameters]@{ReadSymbols=$true; AssemblyResolver=$resolver})
 $helper = [ModuleDefinition]::ReadModule("$client\FastLoad.dll")
-function Hook($name) { $engine.ImportReference(($helper.GetType('FastLoad').Methods | Where-Object Name -eq $name)) }
+function Hook($name, $type = 'FastLoad') { $engine.ImportReference((One ($helper.GetType($type).Methods | Where-Object Name -eq $name))) }
 function One($items) {
     if (@($items).Count -ne 1 -or $null -eq $items) { throw 'Unexpected loader method layout.' }
     $items
@@ -62,6 +62,10 @@ try {
     $jit = One ($manager.NestedTypes | Where-Object Name -like '<JITAssembliesAsync>*')
     $step = One ($jit.Methods | Where-Object Name -eq MoveNext)
     $schedule = One ($step.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::ForEachAsync<System.Reflection.MethodBase>*' })
+    # Hand the original filtered sequence to the scheduler without draining it first.
+    $materialize = One ($step.Body.Instructions | Where-Object { $_.Operand -like '*Enumerable::ToArray<System.Reflection.MethodBase>*' })
+    $materialize.OpCode = [OpCodes]::Nop
+    $materialize.Operand = $null
     $schedule.Operand = Hook Prepare
 
     # The downstream filter already rejects inherited methods. Keep property filtering unchanged.
@@ -79,9 +83,73 @@ try {
     $wait = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*TaskAwaiter::GetResult()*' })
     Mark $load $wait.Previous 'Content registration complete; waiting for JIT'
     Mark $load $wait.Next 'JIT wait complete'
-    $force = One ($engine.GetType('Terraria.Program').Methods | Where-Object Name -eq ForceLoadThread)
+    $program = $engine.GetType('Terraria.Program')
+    $force = One ($program.Methods | Where-Object Name -eq ForceLoadThread)
+    # Count unique engine targets as we collect them instead of scanning all types twice.
+    $preload = One ($program.Methods | Where-Object { $_.Name -eq 'ForceLoadAssembly' -and $_.Parameters[0].ParameterType.Name -eq 'Assembly' })
+    $count = One ($preload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stsfld' -and $_.Operand.Name -eq 'ThingsToLoad' })
+    $field = $count.Operand
+    $start = One ($preload.Body.Instructions | Where-Object { $_.Operand -like '*Assembly::GetTypes()*' })
+    for ($op = $start.Next; $op -ne $count.Next; $op = $op.Next) {
+        $op.OpCode = [OpCodes]::Nop
+        $op.Operand = $null
+    }
+    $jitEngine = One ($program.Methods | Where-Object { $_.Name -eq 'ForceJITOnAssembly' })
+    $collect = One ($jitEngine.Body.Instructions | Where-Object { $_.Operand -like '*Program::CollectMethodsToJIT*' })
+    $il = $jitEngine.Body.GetILProcessor()
+    $il.InsertBefore($collect, $il.Create([OpCodes]::Ldsflda, $field))
+    $collect.Operand = Hook EngineMethods
     Mark $force $force.Body.Instructions[0] 'Base engine preload started'
     Mark $force $force.Body.Instructions[-1] 'Base engine preload complete'
+
+    $unload = One ($manager.Methods | Where-Object Name -eq Unload)
+    $limit = One ($unload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldc_I4_S' -and $_.Operand -eq 10 })
+    $limit.OpCode = [OpCodes]::Ldsfld
+    $limit.Operand = One ($manager.Fields | Where-Object Name -eq oldLoadContexts)
+    $il = $unload.Body.GetILProcessor()
+    $il.InsertAfter($limit, $il.Create([OpCodes]::Call, (Hook CollectionLimit)))
+
+    # Redirect only mod settings and enabled.json. Keep world/player paths unchanged.
+    $organizer = $engine.GetType('Terraria.ModLoader.Core.ModOrganizer')
+    foreach ($method in ($organizer.Methods | Where-Object Name -in 'LoadEnabledMods','SaveEnabledMods')) {
+        $filename = One ($method.Body.Instructions | Where-Object { $_.Operand -eq 'enabled.json' })
+        $il = $method.Body.GetILProcessor()
+        $il.InsertAfter($filename.Next, $il.Create([OpCodes]::Call, (Hook EnabledPath ServerProfiles)))
+    }
+    $configs = $engine.GetType('Terraria.ModLoader.Config.ConfigManager')
+    $init = One ($configs.Methods | Where-Object Name -eq '.cctor')
+    $il = $init.Body.GetILProcessor()
+    foreach ($path in 'ModConfigPath','ServerModConfigPath') {
+        $store = One ($init.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stsfld' -and $_.Operand.Name -eq $path })
+        $il.InsertBefore($store, $il.Create([OpCodes]::Call, (Hook ($path.Replace('ModConfig','Config')) ServerProfiles)))
+    }
+    $net = $engine.GetType('Terraria.ModLoader.ModNet')
+    $configLoad = One ($configs.Methods | Where-Object Name -eq Load)
+    $first = $configLoad.Body.Instructions[0]
+    $il = $configLoad.Body.GetILProcessor()
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldsfld, (One ($net.Fields | Where-Object Name -eq NetReloadActive))))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook LoadConfig ServerProfiles)))
+    $compact = One ($configLoad.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldsfld' -and $_.Operand.Name -eq 'serializerSettingsCompact' })
+    $fallback = $il.Create([OpCodes]::Pop)
+    $il.InsertBefore($first, $il.Create([OpCodes]::Dup))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse, $fallback))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Br, $compact))
+    $il.InsertBefore($first, $fallback)
+
+    # Only change the normal startup preference. A live server always wins.
+    $prefer = One ($net.Methods | Where-Object Name -eq ServerRequiresDifferentVersion)
+    $inactive = One ($prefer.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldc_I4_0' })
+    $inactive.OpCode = [OpCodes]::Ldarg_0
+    $il = $prefer.Body.GetILProcessor()
+    $il.InsertAfter($inactive, $il.Create([OpCodes]::Ldfld, (One ($engine.GetType('Terraria.ModLoader.Core.LocalMod').Fields | Where-Object Name -eq modFile))))
+    $il.InsertAfter($inactive.Next, $il.Create([OpCodes]::Call, (Hook PreferOtherVersion ServerProfiles)))
+    $enter = One ($engine.GetType('Terraria.ModLoader.PlayerLoader').Methods | Where-Object Name -eq OnEnterWorld)
+    $ret = One ($enter.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })
+    $il = $enter.Body.GetILProcessor()
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook EnterWorld ServerProfiles)))
     $engine.Write("$client\tModLoader.dll", [WriterParameters]@{WriteSymbols=$true})
 } finally {
     $helper.Dispose()
@@ -99,15 +167,16 @@ $deps | ConvertTo-Json -Depth 30 | Set-Content "$client\tModLoader.deps.json" -E
 $scratch = [IO.Directory]::CreateTempSubdirectory('FastLoad-').FullName
 $check = Join-Path $scratch Check.dll
 try {
-    Compile Check exe $check ($refs + $cecil)
+    Compile Check exe $check ($refs + $cecil + "$client\FastLoad.dll")
     $fixture = @()
     if ($TestMod) {
         # TmodFile.Open can upgrade legacy files. Only open a disposable copy.
         Copy-Item -LiteralPath $TestMod -Destination "$scratch\sample.tmod"
         $fixture = @("$scratch\sample.tmod")
     }
-    foreach ($root in $steam, $client) {
-        $result = & "$root\dotnet\dotnet.exe" exec --runtimeconfig "$root\tModLoader.runtimeconfig.json" --depsfile "$root\tModLoader.deps.json" --additionalprobingpath "$root\Libraries" $check $root @fixture
+    foreach ($pass in 'stock','cold','cached') {
+        $root = if ($pass -eq 'stock') { $steam } else { $client }
+        $result = & "$root\dotnet\dotnet.exe" exec --runtimeconfig "$root\tModLoader.runtimeconfig.json" --depsfile "$root\tModLoader.deps.json" --additionalprobingpath "$root\Libraries" $check $root $pass @fixture -profile check
         $result | Where-Object { $_ -notlike 'Selection=*' }
         if ($LASTEXITCODE) { throw "Client check failed: $root" }
         $selected = One ($result -like 'Selection=*')
@@ -115,5 +184,7 @@ try {
         elseif ($selected -ne $baseline) { throw 'Method selection or order changed' }
     }
     'Verified identical JIT candidate lists and cancellation.'
-} finally { Remove-Item -LiteralPath $scratch -Recurse -Force }
+} finally {
+    Remove-Item -LiteralPath $scratch -Recurse -Force
+}
 if ((Get-FileHash $original).Hash -ne $releaseHash) { throw 'Steam release changed during build.' }

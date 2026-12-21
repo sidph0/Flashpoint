@@ -40,12 +40,20 @@ solutions/Release/
 
 # Flashpoint: local game binaries, profiles, logs and private settings
 /Client/
-/.env
-/.env.*
+/Profiles/
+/JitPlans/
+/ModConfigs/
+/Mods/
+/Players/
+/Worlds/
+/servers.dat
+**/*.local.json
+**/*.pfx
+**/*.pem
+**/*.key
+**/*.p12
+**/.env
+**/.env.*
 /*.log
 /*.dmp
 /*.tmod
-/*.key
-/*.pem
-/*.pfx
-/*.p12

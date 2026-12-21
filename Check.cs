@@ -10,6 +10,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using Terraria.ModLoader;
 using Terraria.ModLoader.Core;
+using Terraria.ModLoader.Config;
+using System.Collections;
+using log4net;
+using log4net.Appender;
+using log4net.Config;
 
 static class Check
 {
@@ -33,6 +38,144 @@ static class Check
         return new AssemblyLoadContext(archive.Name, isCollectible: true).LoadFromStream(dll);
     }
 
+    static void CheckEnginePreload()
+    {
+        const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+        var program = typeof(Terraria.Program);
+        var fixture = typeof(Check).Assembly;
+        var collect = program.GetMethod("CollectMethodsToJIT", flags)
+            .CreateDelegate<Func<IEnumerable<Type>, IEnumerable<MethodInfo>>>();
+        var expected = collect(fixture.GetTypes()).Select(m => m.MethodHandle).ToHashSet();
+        var type = Assembly.Load("FastLoad").GetType("FastLoad");
+        var actual = (IEnumerable<MethodInfo>)type.GetMethod("EngineMethods").Invoke(null, new object[] { fixture.GetTypes(), 0 });
+        if (!expected.SetEquals(actual.Select(m => m.MethodHandle))) throw new Exception("Engine targets changed");
+        program.GetMethod("ForceLoadAssembly", flags, new[] { typeof(Assembly), typeof(bool) })
+            .Invoke(null, new object[] { fixture, false });
+        foreach (var field in new[] { "ThingsLoaded", "ThingsToLoad" })
+            if ((int)program.GetField(field, flags).GetValue(null) != expected.Count)
+                throw new Exception("Engine prepared duplicate methods or reported the wrong total");
+        Console.WriteLine($"Engine preload: {expected.Count} distinct fixture methods, complete");
+    }
+
+    static async Task CheckPlans(MemoryAppender log)
+    {
+        var run = Assembly.Load("FastLoad").GetType("FastLoad").GetMethod("Prepare")
+            .CreateDelegate<Func<IEnumerable<MethodBase>, Action<MethodBase>, CancellationToken, Task>>();
+        var candidates = typeof(Mono.Cecil.ModuleDefinition).Assembly.GetTypes()
+            .SelectMany(t => t.GetMethods(BindingFlags.DeclaredOnly | BindingFlags.Public | BindingFlags.Instance))
+            .Take(513).ToArray();
+        async Task Exercise(MethodInfo[] methods, string expected = null) {
+            log.Clear();
+            var visits = new int[methods.Length];
+            await run(methods, m => Interlocked.Increment(ref visits[Array.IndexOf(methods, m)]), CancellationToken.None);
+            if (visits.Any(n => n != 1)) throw new Exception("Skipped or repeated method");
+            if (expected != null && !log.GetEvents().Any(e => e.RenderedMessage.Contains(expected)))
+                throw new Exception($"Expected JIT plan {expected}");
+        }
+        foreach (int count in new[] { 0, 1, 7, 8, 9, 255, 256, 257 }) await Exercise(candidates[..count]);
+        await Exercise(candidates);
+        await Exercise(candidates, "3/3 windows reused");
+        Array.Reverse(candidates);
+        await Exercise(candidates, "0/3 windows reused");
+        var file = Path.Combine(Path.GetDirectoryName(typeof(Check).Assembly.Location), "JitPlans", "v1", candidates[0].Module.ModuleVersionId + ".bin");
+        File.WriteAllBytes(file, new byte[] { 1 });
+        await Exercise(candidates, "0/3 windows reused");
+        await Exercise(candidates, "3/3 windows reused");
+        Console.WriteLine("Verified exactly-once batches, selection invalidation and truncated plan recovery");
+    }
+
+    sealed class TestMod : Mod { }
+    sealed class TestConfig : ModConfig
+    {
+        public override ConfigScope Mode => ConfigScope.ServerSide;
+        [ReloadRequired] public bool Feature { get; set; }
+    }
+
+    static void CheckProfile(bool initial)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        string root = Path.GetDirectoryName(typeof(Check).Assembly.Location);
+        Terraria.Program.SavePath = root;
+        string original = Path.Combine(root, "ModConfigs", "Sample_Settings.json");
+        string enabled = Path.Combine(root, "Mods", "enabled.json");
+        if (initial) {
+            Directory.CreateDirectory(Path.GetDirectoryName(original));
+            Directory.CreateDirectory(Path.GetDirectoryName(enabled));
+            File.WriteAllText(original, "{}");
+            File.WriteAllText(enabled, "[]");
+        }
+        TmodFile Archive(string name, byte revision) {
+            var file = (TmodFile)Activator.CreateInstance(typeof(TmodFile), BindingFlags.NonPublic | BindingFlags.Instance,
+                null, new object[] { name + ".tmod", name, new Version(1, 0) }, null);
+            typeof(TmodFile).GetProperty("Hash").SetValue(file, Enumerable.Repeat(revision, 20).ToArray());
+            return file;
+        }
+        var byName = (IDictionary<string, Mod>)typeof(ModLoader).GetField("modsByName", hidden).GetValue(null);
+        var pins = new Dictionary<string, ServerProfiles.Pin>();
+        foreach (string name in new[] { "Sample", "Dependency" }) {
+            var file = Archive(name, 1);
+            var instance = new TestMod();
+            typeof(Mod).GetProperty("File", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(instance, file);
+            byName.Add(name, instance);
+            pins.Add(name, new ServerProfiles.Pin("1.0", Convert.ToHexString(file.Hash), name == "Sample" ? new[] { "Dependency" } : Array.Empty<string>(), true));
+        }
+        var state = new ServerProfiles.Snapshot("first", pins, new() { ["Sample/Settings"] = "{\"Feature\":true}" });
+        if (state.Compatible("Sample", name => Archive(name, (byte)(name == "Dependency" ? 2 : 1))))
+            throw new Exception("Dependency change did not invalidate dependent settings");
+        if (initial) ServerProfiles.Remember(state);
+        else ServerProfiles.Remember(new ServerProfiles.Snapshot("second", new(), new()));
+        var organizer = typeof(AssemblyManager).Assembly.GetType("Terraria.ModLoader.Core.ModOrganizer");
+        var selected = (HashSet<string>)organizer.GetMethod("LoadEnabledMods", hidden).Invoke(null, null);
+        if (!selected.SetEquals(pins.Keys) || !ServerProfiles.PreferOtherVersion(Archive("Sample", 2)) || ServerProfiles.PreferOtherVersion(Archive("Sample", 1)))
+            throw new Exception("Incorrect enabled mods or version preference");
+        var local = typeof(ModLoader).Assembly.GetType("Terraria.ModLoader.Core.LocalMod");
+        var candidate = RuntimeHelpers.GetUninitializedObject(local);
+        local.GetField("modFile").SetValue(candidate, Archive("Sample", 2));
+        var prefer = typeof(ModNet).GetMethod("ServerRequiresDifferentVersion", hidden);
+        bool Reject() => (bool)prefer.Invoke(null, new[] { candidate });
+        if (!Reject()) throw new Exception("Profile version was not selected at startup");
+        var headers = (IList)typeof(ModNet).GetField("SyncModHeaders", hidden).GetValue(null);
+        headers.Add(Activator.CreateInstance(headers.GetType().GenericTypeArguments[0], "Sample", new Version(1, 0), Archive("Sample", 2).Hash));
+        var live = typeof(ModNet).GetField("NetReloadActive", hidden);
+        live.SetValue(null, true);
+        if (Reject()) throw new Exception("Profile overrode a live server version");
+        live.SetValue(null, false);
+        var config = new TestConfig();
+        typeof(ModConfig).GetProperty("Mod").SetValue(config, byName["Sample"]);
+        typeof(ModConfig).GetProperty("Name").SetValue(config, "Settings");
+        typeof(ConfigManager).GetMethod("Add", hidden).Invoke(null, new object[] { config });
+        if (!config.Feature || ServerProfiles.LoadConfig(config, true) != null) throw new Exception("Profile precedence failed");
+        var pending = (IList)typeof(ModNet).GetField("pendingConfigs", hidden).GetValue(null);
+        var check = typeof(ModNet).GetMethod("AnyModNeedsReloadFromNetConfigsCheckOnly", hidden);
+        bool Changed(string json) {
+            pending.Clear();
+            pending.Add(Activator.CreateInstance(pending.GetType().GenericTypeArguments[0], "Sample", "Settings", json));
+            return (bool)check.Invoke(null, new object[] { null });
+        }
+        if (Changed(state.Configs[config.FullName]) || Changed(state.Configs[config.FullName]) || !Changed("{}"))
+            throw new Exception("Unchanged join, reconnect or changed-server validation failed");
+        typeof(ConfigManager).GetMethod("Save", hidden).Invoke(null, new object[] { config });
+        if (File.ReadAllText(original) != "{}" || File.ReadAllText(enabled) != "[]") throw new Exception("Original configuration changed");
+        Console.WriteLine("Server profile: matching join and reconnect required no config reload; changed server required reload");
+        int before = GC.CollectionCount(GC.MaxGeneration);
+        typeof(AssemblyManager).GetMethod("Unload", hidden).Invoke(null, null);
+        if (GC.CollectionCount(GC.MaxGeneration) != before) throw new Exception("Empty unload forced GC");
+        var contexts = (List<WeakReference<AssemblyLoadContext>>)typeof(AssemblyManager).GetField("oldLoadContexts", hidden).GetValue(null);
+        AddUnloadingContext(contexts);
+        typeof(AssemblyManager).GetMethod("Unload", hidden).Invoke(null, null);
+        if (FastLoad.CollectionLimit(contexts) != 0) throw new Exception("Collectible context survived unload");
+        Console.WriteLine("Empty unload skipped forced collections; test context released");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void AddUnloadingContext(List<WeakReference<AssemblyLoadContext>> contexts)
+    {
+        var context = new AssemblyLoadContext("Unload check", isCollectible: true);
+        contexts.Add(new(context));
+        if (FastLoad.CollectionLimit(contexts) != 10) throw new Exception("Live context lost collection allowance");
+        context.Unload();
+    }
+
     static async Task Main(string[] args)
     {
         var loader = typeof(AssemblyManager).Assembly;
@@ -44,13 +187,26 @@ static class Check
                 if (method.Name is "Load" or "LoadModContent" or "ForceLoadThread")
                     RuntimeHelpers.PrepareMethod(method.MethodHandle);
 
-        var assemblies = new[] { args.Length == 2 ? ReadMod(args[1]) : typeof(Mono.Cecil.ModuleDefinition).Assembly };
+        bool flashpoint = loader.GetReferencedAssemblies().Any(a => a.Name == "FastLoad");
+        var log = new MemoryAppender { Fix = log4net.Core.FixFlags.Message };
+        var repository = LogManager.GetRepository(loader);
+        BasicConfigurator.Configure(repository, log);
+        ((log4net.Repository.Hierarchy.Hierarchy)repository).Root.Level = log4net.Core.Level.Info;
+        if (Assembly.GetEntryAssembly() != typeof(Check).Assembly || !Path.GetDirectoryName(typeof(Check).Assembly.Location).StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase))
+            throw new Exception("Expected a disposable cache directory");
+        var assemblies = new[] { args.Length == 5 ? ReadMod(args[2]) : typeof(Mono.Cecil.ModuleDefinition).Assembly };
         var selection = new Selection();
         var timer = Stopwatch.StartNew();
         await AssemblyManager.JITAssembliesAsync(assemblies, selection, CancellationToken.None);
         Console.WriteLine($"First pass: {timer.Elapsed.TotalMilliseconds:F1} ms; {selection.Methods.Count} candidates");
-        if (selection.Methods.Count < (args.Length == 2 ? 1 : 1000)) throw new Exception("Missing assembly methods");
+        if (selection.Methods.Count < (args.Length == 5 ? 1 : 1000)) throw new Exception("Missing assembly methods");
         Console.WriteLine("Selection=" + string.Join(',', selection.Methods));
+        if (flashpoint && selection.Methods.Count >= 256) {
+            var timing = log.GetEvents().SingleOrDefault(e => e.LoggerName == "Flashpoint" && e.RenderedMessage.Contains("JIT plan"))?.RenderedMessage;
+            if (timing == null) throw new Exception($"Missing timing: {string.Join("; ", log.GetEvents().Select(e => e.RenderedMessage))}");
+            Console.WriteLine(timing);
+            if (timing.Contains("plan 0/") != (args[1] == "cold")) throw new Exception("Unexpected cache state");
+        }
 
         var filter = new PreJITFilter();
         var times = new double[5];
@@ -70,19 +226,10 @@ static class Check
         }
         catch (OperationCanceledException) { }
 
-        if (loader.GetReferencedAssemblies().Any(a => a.Name == "FastLoad")) {
-            var run = Assembly.Load("FastLoad").GetType("FastLoad").GetMethod("Prepare")
-                .CreateDelegate<Func<MethodBase[], Action<MethodBase>, CancellationToken, Task>>();
-            var candidates = typeof(Mono.Cecil.ModuleDefinition).Assembly.GetTypes()
-                .SelectMany(t => t.GetMethods(BindingFlags.DeclaredOnly | BindingFlags.Public | BindingFlags.Instance))
-                .Take(257).ToArray();
-            foreach (int count in new[] { 0, 1, 7, 8, 9, 257 }) {
-                var methods = candidates[..count];
-                var visits = new int[count];
-                await run(methods, m => Interlocked.Increment(ref visits[Array.IndexOf(methods, m)]), CancellationToken.None);
-                if (visits.Any(n => n != 1)) throw new Exception("Skipped or repeated method");
-            }
-            Console.WriteLine("Batch boundaries and exactly-once delivery passed");
+        if (flashpoint) CheckProfile(args[1] == "cold");
+        if (flashpoint && args[1] == "cached") {
+            CheckEnginePreload();
+            await CheckPlans(log);
         }
     }
 }

@@ -1,12 +1,23 @@
 # Flashpoint
 
-An experimental Windows launcher for the Steam release of tModLoader **2026.10.3.1**. Flashpoint builds a separate client from your installed files. It batches mod compilation, skips redundant method scans and adds startup timing to `Client/tModLoader-Logs/client.log`. It does not cache native code between launches.
+An experimental Windows launcher for the Steam release of tModLoader **2026.10.3.1**. Flashpoint builds a separate client from your installed files. On first launch it prepares each distinct engine method once and starts compiling mod methods while it discovers later ones.
+
+Flashpoint saves **compilation plans, not native code**, under `Client/JitPlans`. It uses previous batch timings to start slow work earlier. The loader still applies the current mod filters and checks all selected methods on each launch so mods can unload and reload normally. Small selections (under 256 methods) do not use plans. To reset the timings, close the client and delete only `Client/JitPlans`.
 
 1. Install Terraria and the matching tModLoader release through Steam. Install PowerShell 7.3 or newer and an x64 .NET SDK (7.0.100 or newer).
 2. From the repository folder, run `pwsh -NoProfile -File .\Build.ps1`. For a different Steam library, add `-SteamPath 'D:\SteamLibrary\steamapps\common\tModLoader'`. The build checks the release and compares method selection with the original loader.
 3. Keep Steam open and run `Flashpoint.bat`. The executable files are separate, but the client uses your normal mods, settings, characters and worlds. Back up saves first. Do not run both clients at once. Launch tModLoader normally through Steam to switch back.
 
-Do not upload the `Client` folder, mods, saves, crash dumps or unredacted logs. For performance reports, share the `JITModsAsync`, `Mod Load Completed` and `[Flashpoint]` timings only. The build benchmark measures an isolated compilation pass, not full game startup.
+## Multiplayer profiles
+
+Start `Flashpoint.bat -profile MyServer` before joining. Use a different short alias for each server, not its address or password. The first run copies your enabled list and mod settings into `Client/Profiles/server-MyServer`. Join normally and accept any required changes. After you enter the world, Flashpoint remembers the loaded versions, hashes, dependencies and server configurations locally.
+
+Use the same command for subsequent launches. The client selects the profile before loading mods. The real server still checks your mods and settings. Changes or unavailable versions can still require a download or reload. If the endpoint changes, use a new alias. Launch without `-profile` for single-player or your original settings. Profiles do not copy or replace characters or worlds. Installed mods and downloads are shared with the normal client.
+
+## Verification
+The build compares stock, empty-cache and cached launches in separate processes using a temporary folder. Add `-TestMod 'path\to\mod.tmod'` to measure a trusted standalone mod with no missing dependencies. These are isolated method preparation times, not full game startup times.
+
+Do not upload the `Client` folder, mods, saves, crash dumps or unredacted logs. For performance reports, share the `JITModsAsync`, `Mod Load Completed` and `[Flashpoint]` timings from `Client/tModLoader-Logs/client.log` only.
 
 ---
 # tModLoader, a Terraria modding API [![Build Status](https://travis-ci.org/tModLoader/tModLoader.svg?branch=master)](https://travis-ci.org/tModLoader/tModLoader) [![Discord](https://img.shields.io/discord/103110554649894912.svg?style=flat-square)](https://tmodloader.net/discord)

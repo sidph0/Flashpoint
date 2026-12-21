@@ -1,6 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
+using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
 using System.Threading;
 using System.Threading.Tasks;
 using log4net;
@@ -12,6 +17,16 @@ public static class FastLoad
 
     public static void Mark(string phase) => Log.Info(phase);
 
+    // Test weak references in a separate frame so a probe cannot keep an assembly
+    // alive across Collect. Retain tML's ten-cycle limit for slow or leaked contexts.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static int CollectionLimit(List<WeakReference<AssemblyLoadContext>> contexts)
+    {
+        foreach (var context in contexts)
+            if (context.TryGetTarget(out _)) return 10;
+        return 0;
+    }
+
     public static void LoadContent(Action<Mod> load, Mod mod)
     {
         long start = Stopwatch.GetTimestamp();
@@ -21,23 +36,153 @@ public static class FastLoad
             Log.Info($"{mod.Name}: content callback {elapsed.TotalMilliseconds:F0} ms");
     }
 
-    // tML already materializes this array and supplies its own per-method error collector.
-    public static async Task Prepare(MethodBase[] methods, Action<MethodBase> compile, CancellationToken token)
+    // Reflection returns inherited methods once per derived type. Keep closed generic
+    // instantiations and overrides distinct, but only prepare each handle once.
+    public static IEnumerable<MethodInfo> EngineMethods(IEnumerable<Type> types, ref int total)
     {
-        if (methods.Length == 0) return;
-        long start = Stopwatch.GetTimestamp();
-        const int batch = 8;
-        await Parallel.ForAsync(0, (methods.Length - 1) / batch + 1, token, (index, cancel) => {
-            int end = Math.Min(methods.Length, (index + 1) * batch);
-            for (int i = index * batch; i < end; i++) {
-                cancel.ThrowIfCancellationRequested();
-                compile(methods[i]);
-            }
-            return ValueTask.CompletedTask;
-        }).ConfigureAwait(false);
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var seen = new HashSet<RuntimeMethodHandle>();
+        var result = new List<MethodInfo>();
+        foreach (Type type in types)
+            foreach (MethodInfo method in type.GetMethods(flags))
+                if (!method.IsAbstract && !method.ContainsGenericParameters && seen.Add(method.MethodHandle) && method.GetMethodBody() != null)
+                    result.Add(method);
+        total = result.Count;
+        return result;
+    }
 
-        var elapsed = Stopwatch.GetElapsedTime(start);
-        if (elapsed.TotalMilliseconds >= 100)
-            Log.Info($"{methods[0].Module.Assembly.GetName().Name}: JIT batch {methods.Length} methods in {elapsed.TotalMilliseconds:F0} ms");
+    private const int BatchSize = 8;
+    private const int WindowSize = 256;
+
+    private sealed class Window
+    {
+        public readonly MethodBase[] Methods;
+        public readonly int[] Costs;
+        public Window(MethodBase[] methods)
+        {
+            Methods = methods;
+            Costs = new int[(methods.Length + BatchSize - 1) / BatchSize];
+        }
+
+        public int Signature()
+        {
+            // Hints are useful only for the same ordered selection, including library DLLs.
+            Module current = null;
+            int signature = Methods.Length;
+            foreach (var method in Methods) {
+                if (method.Module != current) {
+                    current = method.Module;
+                    signature = unchecked(signature * 31 + current.ModuleVersionId.GetHashCode());
+                }
+                signature = unchecked(signature * 31 + method.MetadataToken);
+            }
+            return signature;
+        }
+    }
+
+    private sealed class Plan
+    {
+        private readonly List<(int Signature, int[] Costs)> windows = new();
+        private string file;
+        private string name;
+        private BinaryReader reader;
+        private int hits;
+        private int count;
+
+        private int[] ReadOrder(int signature, int n)
+        {
+            try {
+                if (windows.Count == 0 && File.Exists(file))
+                    reader = new BinaryReader(File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete));
+                if (reader == null) return null;
+                if (reader.ReadInt32() == signature) {
+                    // Only timings come from disk. Never let cache data choose a method.
+                    var order = new int[n];
+                    var priority = new int[n];
+                    for (int i = 0; i < n; i++) {
+                        order[i] = i;
+                        priority[i] = ~reader.ReadInt32();
+                    }
+                    Array.Sort(priority, order);
+                    hits++;
+                    return order;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                Log.Warn($"Cannot read JIT plan: {ex.Message}");
+            }
+            reader?.Dispose();
+            reader = null;
+            return null;
+        }
+
+        public IEnumerable<(Window Window, int Index)> Schedule(IEnumerable<MethodBase> candidates)
+        {
+            // One producer evaluates tML's filters in order. Workers can start on the
+            // first window while the producer discovers the rest of the mod.
+            foreach (var methods in candidates.Chunk(WindowSize)) {
+                var window = new Window(methods);
+                if (count == 0 && methods.Length == WindowSize) {
+                    name = methods[0].Module.Assembly.GetName().Name;
+                    string root = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
+                    file = Path.Combine(root, "JitPlans", "v1", methods[0].Module.ModuleVersionId + ".bin");
+                }
+                count += methods.Length;
+                int[] order = null;
+                if (file != null) {
+                    int signature = window.Signature();
+                    order = ReadOrder(signature, window.Costs.Length);
+                    windows.Add((signature, window.Costs));
+                }
+                for (int i = 0; i < window.Costs.Length; i++)
+                    yield return (window, order == null ? i : order[i]);
+            }
+        }
+
+        public void Close() => reader?.Dispose();
+
+        public void Finish(TimeSpan elapsed)
+        {
+            if (file == null) return;
+            Log.Info($"{name}: {count} methods in {elapsed.TotalMilliseconds:F0} ms; JIT plan {hits}/{windows.Count} windows reused");
+            if (hits == windows.Count) return;
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            string temp = file + "." + Guid.NewGuid().ToString("N");
+            try {
+                using (var writer = new BinaryWriter(File.Open(temp, FileMode.CreateNew, FileAccess.Write))) {
+                    foreach (var window in windows) {
+                        writer.Write(window.Signature);
+                        foreach (int cost in window.Costs) writer.Write(cost);
+                    }
+                }
+                File.Move(temp, file, overwrite: true);
+            }
+            finally { File.Delete(temp); }
+        }
+    }
+
+    public static async Task Prepare(IEnumerable<MethodBase> methods, Action<MethodBase> compile, CancellationToken token)
+    {
+        long start = Stopwatch.GetTimestamp();
+        var plan = new Plan();
+        try {
+            token.ThrowIfCancellationRequested();
+            await Parallel.ForEachAsync(plan.Schedule(methods), token, (work, cancel) => {
+                var (window, index) = work;
+                int end = Math.Min(window.Methods.Length, (index + 1) * BatchSize);
+                long begin = Stopwatch.GetTimestamp();
+                for (int i = index * BatchSize; i < end; i++) {
+                    cancel.ThrowIfCancellationRequested();
+                    compile(window.Methods[i]);
+                }
+                window.Costs[index] = (int)Math.Min(int.MaxValue, Stopwatch.GetTimestamp() - begin);
+                return ValueTask.CompletedTask;
+            }).ConfigureAwait(false);
+        }
+        finally { plan.Close(); }
+        try { plan.Finish(Stopwatch.GetElapsedTime(start)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            Log.Warn($"Cannot save JIT plan: {ex.Message}");
+        }
     }
 }
