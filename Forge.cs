@@ -75,6 +75,7 @@ public static class Forge
         });
         if (!offline) {
             HookPlan.Bind(assembly, file, key);
+            ContentDatabase.Bind(assembly, file, key);
             var map = new Dictionary<Type, byte>();
             var direct = Generate ? new List<Type>() : null;
             for (int i = 0; i < types.Length; i++) {
@@ -132,7 +133,11 @@ public static class Forge
             using var handle = file.Open();
             using var bytes = new MemoryStream(file.GetModAssembly(), writable: false);
             using var mod = Mono.Cecil.ModuleDefinition.ReadModule(bytes);
-            if (Keys.TryGetValue(file, out var key)) HookPlan.Compile(mod, engine, file, key);
+            if (Keys.TryGetValue(file, out var key)) {
+                ContentDatabase.Compile(mod, file, key);
+                Presentation.Compile(mod.Mvid, file, key);
+                HookPlan.Compile(mod, engine, file, key);
+            }
             foreach (var member in mod.GetMemberReferences()) {
                 if (member.DeclaringType.Scope?.Name != "TerrariaHooks" || !member.Name.StartsWith("add_", StringComparison.Ordinal) ||
                     !accessors.TryGetValue(member.FullName, out var target)) continue;

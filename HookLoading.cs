@@ -81,6 +81,7 @@ public static class HookLoading
 
     public static void Uninstall()
     {
+        Presentation.Clear();
         foreach (var hook in Scans) hook.Dispose();
         Scans.Clear();
         index = null;

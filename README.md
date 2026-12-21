@@ -27,6 +27,9 @@ Close the game and run `pwsh -NoProfile -File .\Forge.ps1 -Profile MyServer -Fix
 Launch with `Flashpoint.bat -profile MyServer -fixed`. This loads the prepared mod images in non-collectible contexts. The original mods remain installed and the server still validates them. Restart instead of reloading; use normal mode without `-fixed` to sync a changed server. After updating mods or rebuilding Flashpoint, run Forge with `-Fixed` again. The images under `Client/FixedPacks` are local executable files. Do not share them or use someone else's cache.
 
 Both modes learn successful immediate texture requests during loading. The next load of the same ordered pack can request those textures asynchronously, subject to a 96 MiB budget. Removing `Client/StartupCache` resets the predictions. Flashpoint batches only verified consecutive IL hook pairs; other mod versions use the original registration path.
+
+Fixed packs keep a local data snapshot in `Client/StartupCache/warm.bin`. It contains reusable data, not process memory. A new launch checks each section against its mod or pack identity. Forge links supported Calamity edits and compiles constant-only entity defaults. The runtime keeps gameplay callbacks, item instances and server validation live. Compatible flight UI and boss textures load on demand, with advance requests at world entry and boss spawn. Use `-auditload` to compare restored defaults and geometry to the normal callbacks. No service or automatic prelaunch is installed.
+
 ## Optional engine precompilation
 
 Use `pwsh -NoProfile -File .\Build.ps1 -Crossgen2 'D:\Tools\crossgen2.exe'` with the Windows x64 Microsoft.NETCore.App.Crossgen2.win-x64 8.0.0 tool. This experimental build precompiles the patched engine, Flashpoint helper, FNA, ReLogic and MonoMod.Utils, not reloadable mod assemblies. Run the normal build again to return to managed images. Run Forge after rebuilding the client.

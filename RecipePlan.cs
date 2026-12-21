@@ -4,8 +4,8 @@ using System.Runtime.InteropServices;
 using Terraria;
 using Terraria.ModLoader;
 
-// Cache only the derived output -> recipe index. Conditions, ingredient groups,
-// disabled state and mod callbacks remain authoritative on every load.
+// Snapshot the finished buckets, not mutable recipe objects or mod callbacks.
+// Verify every output against this run's recipe order and current disable flags.
 public static class RecipePlan
 {
     public static int[][] Build()
@@ -20,40 +20,56 @@ public static class RecipePlan
 
     public static int[][] Compile(int[] outputs, int itemCount, StartupCache cache)
     {
-        // The stored vector contains counts, not externally supplied recipe IDs.
-        // Validate each bucket against its live input before returning the table.
-        var bytes = cache?.Read("crafting", checked(itemCount * sizeof(int)));
-        var counts = bytes?.Length == itemCount * sizeof(int) ? MemoryMarshal.Cast<byte, int>(bytes).ToArray() : null;
-        int[][] result;
-        if (counts != null && TryFill(outputs, counts, out result)) {
-            FastLoad.Mark($"Recipe plan: reused {outputs.Length} live recipe slots");
-            return result;
+        int capacity = checked((itemCount + outputs.Length + 1) * sizeof(int));
+        byte[] data = cache?.Read("recipe-index", capacity);
+        if (data != null && Restore(data, outputs, itemCount) is { } restored) {
+            FastLoad.Mark($"Snapshot recipes: restored {outputs.Length} slots");
+            return restored;
         }
-        counts = new int[itemCount];
+        var counts = new int[itemCount];
         foreach (int type in outputs) if (type != -1) counts[type]++;
-        cache?.Save("crafting", MemoryMarshal.AsBytes(counts.AsSpan()));
-        if (!TryFill(outputs, counts, out result)) throw new InvalidDataException("Inconsistent crafting table");
-        FastLoad.Mark($"Recipe plan: compiled {outputs.Length} live recipe slots");
+        var result = new int[itemCount][];
+        for (int i = 0; i < counts.Length; i++) result[i] = counts[i] == 0 ? Array.Empty<int>() : new int[counts[i]];
+        for (int i = outputs.Length - 1; i >= 0; i--) {
+            int type = outputs[i];
+            if (type != -1) result[type][--counts[type]] = i;
+        }
+        if (cache != null) {
+            using var stream = new MemoryStream(capacity);
+            using var writer = new BinaryWriter(stream);
+            writer.Write(outputs.Length);
+            foreach (var group in result) {
+                writer.Write(group.Length);
+                stream.Write(MemoryMarshal.AsBytes(group.AsSpan()));
+            }
+            cache.Save("recipe-index", stream.GetBuffer().AsSpan(0, (int)stream.Length));
+        }
+        FastLoad.Mark($"Snapshot recipes: rebuilt {outputs.Length} slots");
         return result;
     }
 
-    private static bool TryFill(int[] outputs, int[] counts, out int[][] result)
+    private static int[][] Restore(byte[] data, int[] outputs, int itemCount)
     {
-        result = new int[counts.Length][];
-        int slots = 0;
-        for (int i = 0; i < counts.Length; i++) {
-            int count = counts[i];
-            if ((uint)count > outputs.Length - slots) return false;
-            slots += count;
-            result[i] = count == 0 ? Array.Empty<int>() : new int[count];
+        if (data.Length % sizeof(int) != 0) return null;
+        var raw = MemoryMarshal.Cast<byte, int>(data);
+        if (raw.Length < itemCount + 1 || raw[0] != outputs.Length) return null;
+        int total = 0, pos = 1;
+        foreach (int id in outputs) if (id != -1) total++;
+        if (raw.Length != itemCount + total + 1) return null;
+        var result = new int[itemCount][];
+        for (int id = 0; id < itemCount; id++) {
+            int n = raw[pos++];
+            if ((uint)n > total) return null;
+            var slots = raw.Slice(pos, n);
+            int last = -1;
+            foreach (int index in slots) {
+                if (index <= last || index >= outputs.Length || outputs[index] != id) return null;
+                last = index;
+            }
+            result[id] = slots.ToArray();
+            pos += n;
+            total -= n;
         }
-        for (int i = outputs.Length - 1; i >= 0; i--) {
-            int type = outputs[i];
-            if (type == -1) continue;
-            if (counts[type] == 0) return false;
-            result[type][--counts[type]] = i;
-            slots--;
-        }
-        return slots == 0;
+        return total == 0 ? result : null;
     }
 }

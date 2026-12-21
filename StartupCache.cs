@@ -16,6 +16,8 @@ public sealed class StartupCache
     private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "StartupCache");
     private const int MaxAssets = 128 * 1024 * 1024;
     private readonly string folder;
+    private readonly Snapshot snapshot;
+    public static void BeginRead() => Snapshot.Begin(Root);
     private readonly byte[] key;
     private readonly Dictionary<TmodFile, int> ids = new();
     internal IEnumerable<TmodFile> Files => ids.Keys;
@@ -30,6 +32,7 @@ public sealed class StartupCache
         if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(mod.Code) is not { } context || context == System.Runtime.Loader.AssemblyLoadContext.Default) return;
         var file = Loading.FileOf(context);
         AssetIndex.Bind(mod.RootContentSource, file);
+        Presentation.Prepare(mod);
         cache.Prediction.Prepare(mod, file, cache.ids[file]);
     }
     public int TextureHits => hits;
@@ -61,6 +64,7 @@ public sealed class StartupCache
         }
         key = hash.GetHashAndReset();
         if (!offline) {
+            snapshot = Snapshot.Acquire();
             ReadImages();
             Prediction = new AssetPrediction(this);
         }
@@ -68,6 +72,7 @@ public sealed class StartupCache
 
     internal byte[] Read(string name, int max, byte[] artifactKey = null)
     {
+        if (snapshot?.Find(name, max, artifactKey ?? key) is { } saved) return saved;
         string path = Path.Combine(folder, name);
         if (!File.Exists(path)) return null;
         try {
@@ -78,7 +83,9 @@ public sealed class StartupCache
             if (!header[..32].SequenceEqual(artifactKey ?? key)) return null;
             byte[] data = GC.AllocateUninitializedArray<byte>((int)file.Length - 64);
             file.ReadExactly(data);
-            return header[32..].SequenceEqual(SHA256.HashData(data)) ? data : null;
+            if (!header[32..].SequenceEqual(SHA256.HashData(data))) return null;
+            snapshot?.Keep(name, artifactKey ?? key, data);
+            return data;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
             FastLoad.Mark("Startup cache unavailable; using original mod files.");
@@ -181,6 +188,7 @@ public sealed class StartupCache
         Reset();
         if (cache == null) return;
         ItemTemplates.Finish();
+        ContentDatabase.Finish();
         if (FixedPack.Active() && !Terraria.Main.dedServ && Array.IndexOf(Environment.GetCommandLineArgs(), "-auditload") >= 0) {
             var page = Terraria.Main.BestiaryUI;
             bool deferred = !page.Children.Any();
@@ -189,6 +197,10 @@ public sealed class StartupCache
             FastLoad.Mark(deferred ? "Deferred bestiary controls verified" : "Bestiary previously opened by mod");
         }
         cache.Hooks?.Finish(cache);
+        try { cache.snapshot?.Finish(cache.folder); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            FastLoad.Mark("Cannot persist startup snapshot; using individual artifacts.");
+        }
         cache.Prediction?.Finish(cache, cache.ids);
         FastLoad.Mark($"MonoMod IL batches: {HookBatch.Count}");
         if (cache.dirty != 0) {

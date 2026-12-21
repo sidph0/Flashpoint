@@ -46,7 +46,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan') { "$PSScriptRoot\$name.cs" }
+$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan','CriticalPath','ContentDatabase','Presentation','Snapshot') { "$PSScriptRoot\$name.cs" }
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -130,6 +130,11 @@ try {
             $lookup.OpCode = [OpCodes]::Call
             $lookup.Operand = $replacement
         }
+        $copyIL = One ($utils.GetType('MonoMod.Utils.DynamicMethodDefinition').Methods | Where-Object Name -eq '_CopyMethodToDefinition')
+        $readBytes = One ($copyIL.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetILAsByteArray' })
+        $il = $copyIL.Body.GetILProcessor()
+        $il.InsertAfter($readBytes, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertAfter($readBytes.Next, $il.Create([OpCodes]::Call, $utils.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq SourceBytes)))))
         $utils.Write("$client\$monoMod", [WriterParameters]@{WriteSymbols=$true})
     } finally { $utils.Dispose() }
 
@@ -232,7 +237,9 @@ try {
         $update = One ($state.Methods | Where-Object Name -eq UpdateEndOfChain)
         $copy = One ($update.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::.ctor(MonoMod.Utils.DynamicMethodDefinition)' })
         $copy.OpCode = [OpCodes]::Call
-        $copy.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Editable)))
+        $il = $update.Body.GetILProcessor()
+        $il.InsertBefore($copy, $il.Create([OpCodes]::Ldarg_0))
+        $copy.Operand = $rt.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq Editable)))
         $apply = One ($state.Methods | Where-Object Name -eq InvokeManipulator)
         $applyCall = One ($apply.Body.Instructions | Where-Object { $_.Operand -like '*ILContext::Invoke(*' })
         $applyCall.OpCode = [OpCodes]::Call
@@ -564,6 +571,24 @@ try {
         $query.Operand = Hook ResizeTypes
     }
 
+    # Keep the original mod callback when the override isn't wholly static.
+    foreach ($kind in 'Item','NPC','Projectile') {
+        $owner = $engine.GetType("Terraria.ModLoader.${kind}Loader")
+        $method = One ($owner.NestedTypes.Methods | Where-Object { $_.Name -like '<SetDefaults>b__*_0' -and $_.Body.Instructions.Operand -like "*Mod$kind`::SetDefaults()*" })
+        $invoke = One ($method.Body.Instructions | Where-Object { $_.Operand.Name -eq 'SetDefaults' })
+        $il = $method.Body.GetILProcessor()
+        $next = $invoke.Next
+        $call = $il.Create($invoke.OpCode, $invoke.Operand)
+        $invoke.OpCode = [OpCodes]::Dup
+        $invoke.Operand = $null
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_1))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Call, (Hook Restore ContentDatabase)))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Brfalse_S, $call))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Pop))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ret))
+        $il.InsertBefore($next, $call)
+    }
+
     # Replace only literal stores inside the vanilla dispatch. Variant selection,
     # mod callbacks and all other surrounding Item.SetDefaults logic stay live.
     $item = $engine.GetType('Terraria.Item')
@@ -814,6 +839,15 @@ try {
     $il = $enter.Body.GetILProcessor()
     $il.InsertBefore($ret, $il.Create([OpCodes]::Ldarg_0))
     $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook EnterWorld ServerProfiles)))
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook EnterWorld Presentation)))
+    $npcDefaults = One ($engine.GetType('Terraria.ModLoader.NPCLoader').Methods | Where-Object Name -eq SetDefaults)
+    $il = $npcDefaults.Body.GetILProcessor()
+    foreach ($exit in @($npcDefaults.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })) {
+        $exit.OpCode = [OpCodes]::Ldarg_0
+        $il.InsertAfter($exit, $il.Create([OpCodes]::Call, (Hook PredictBoss Presentation)))
+        $il.InsertAfter($exit.Next, $il.Create([OpCodes]::Ret))
+    }
     $standard = One ($engine.GetType('Terraria.ModLoader.ILoadable/AutoloadImpl').Methods | Where-Object Name -eq Autoload)
     $first = $standard.Body.Instructions[0]
     $il = $standard.Body.GetILProcessor()
@@ -831,6 +865,10 @@ try {
     foreach ($name in 'OnModLoad','PostSetupContent','AddRecipes','PostAddRecipes','PostSetupRecipes','AddRecipeGroups') {
         TimeCalls (One ($systems.Methods | Where-Object Name -eq $name)) @($name) -Instance
     }
+    $onLoad = One ($systems.Methods | Where-Object Name -eq OnModLoad)
+    $call = One ($onLoad.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OnModLoad' })
+    $call.OpCode = [OpCodes]::Call
+    $call.Operand = Hook LoadSystem Presentation
     $recipeSetup = One ($load.Body.Instructions | Where-Object { $_.Operand.Name -eq 'SetupRecipes' })
     $il = $load.Body.GetILProcessor()
     $il.InsertBefore($recipeSetup, $il.Create([OpCodes]::Call, (Hook Begin RecipeItems)))

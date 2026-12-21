@@ -183,7 +183,23 @@ static class Check
             Interlocked.Increment(ref visits[i]);
         }, CancellationToken.None);
         if (visits.Any(n => n != 1)) throw new Exception("Duplicate or missing assembly");
+        if (Environment.ProcessorCount > 2) {
+            using var dependent = new ManualResetEventSlim();
+            // A slow unrelated root must not hold back the next critical dependency.
+            Loading.Schedule(new[] { Array.Empty<int>(), Array.Empty<int>(), new[] { 0 } }, 0, i => {
+                if (i == 1 && !dependent.Wait(3000)) throw new Exception("Independent branch blocked the critical path");
+                if (i == 2) dependent.Set();
+            }, CancellationToken.None);
+        }
+        try {
+            Loading.Schedule(parents, 0, i => { if (i == 0) throw new InvalidDataException(); }, CancellationToken.None);
+            throw new Exception("Lost preparation error");
+        }
+        catch (InvalidDataException) { }
         var order = new List<int>();
+        Loading.Schedule(new[] { new[] { 1 }, Array.Empty<int>() }, 0, order.Add, CancellationToken.None);
+        if (!order.SequenceEqual(new[] { 1, 0 })) throw new Exception("Forward dependency not prepared first");
+        order.Clear();
         parents[0] = new[] { 3 };
         Loading.Schedule(parents, 0, order.Add, CancellationToken.None);
         if (!order.SequenceEqual(Enumerable.Range(0, 4))) throw new Exception("Forward reference reordered");
@@ -226,10 +242,37 @@ static class Check
             }
         }
         Verify(new[] { 1, 3, -1, 1 });
+        Verify(new[] { 1, 3, -1, 1 });
         Verify(new[] { 1, -1, 1, 3 });
         Verify(new[] { 3, 3, 2, 3 });
+        Verify(new[] { 3, 3, 2, 3 });
+        Verify(new[] { -1, -1, -1, -1 });
         Verify(Array.Empty<int>());
         StartupCache.Reset();
+    }
+
+    static void CheckSnapshot()
+    {
+        var type = typeof(StartupCache).Assembly.GetType("Snapshot");
+        var snapshot = Activator.CreateInstance(type);
+        var key = Enumerable.Repeat((byte)7, 32).ToArray();
+        var packed = new byte[] { 2, 3, 7, 13 };
+        type.GetMethod("Keep").Invoke(snapshot, new object[] { "item", key, packed });
+        var dir = Path.GetDirectoryName(typeof(Check).Assembly.Location);
+        type.GetMethod("Finish").Invoke(snapshot, new object[] { dir });
+        string path = Path.Combine(dir, "warm.bin");
+        byte[] Read(byte[] identity) {
+            var restored = type.GetMethod("Read", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { path });
+            return (byte[])type.GetMethod("Find").Invoke(restored, new object[] { "item", 4, identity });
+        }
+        if (!Read(key).SequenceEqual(packed) || Read(new byte[32]) != null) throw new Exception("Snapshot validation failed");
+        var bytes = File.ReadAllBytes(path);
+        bytes[^1] ^= 1;
+        File.WriteAllBytes(path, bytes);
+        if (Read(key) != null) throw new Exception("Corrupt snapshot accepted");
+        File.WriteAllBytes(path, bytes[..6]);
+        if (Read(key) != null) throw new Exception("Short snapshot accepted");
+        Console.WriteLine("Verified snapshot identity, corruption, truncation and ordered recipe restoration");
     }
 
     static void CheckItemHeaders()
@@ -705,6 +748,7 @@ static class Check
             CheckSchedule();
             CheckItemHeaders();
             CheckTemplates();
+            CheckSnapshot();
             CheckRegistration();
             CheckArchive();
             CheckDaybreak();

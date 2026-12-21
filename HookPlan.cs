@@ -59,6 +59,10 @@ public static class HookPlan
             Plans.Add(assembly, new Plan(edit, capture, BitConverter.ToInt32(bytes, 8)));
     }
 
+    public static byte[] SourceBytes(byte[] original, MethodBase source) => CalamityPlan.SourceBytes(original, source);
+    public static MonoMod.Utils.DynamicMethodDefinition Editable(MonoMod.Utils.DynamicMethodDefinition source, object state) =>
+        CalamityPlan.Editable(source, state);
+
     public static void Invoke(ILContext context, ILContext.Manipulator apply)
     {
         if (CalamityPlan.TryApply(context, apply)) return;

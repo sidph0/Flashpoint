@@ -1,0 +1,258 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Graphics;
+using MonoMod.Cil;
+using MonoMod.RuntimeDetour;
+using ReLogic.Content;
+using ReLogic.Content.Sources;
+using Terraria;
+using Terraria.DataStructures;
+using Terraria.ModLoader;
+using Terraria.ModLoader.Assets;
+using Terraria.ModLoader.Core;
+
+// Only these releases have the verified texture-only flight bar and standalone
+// geometry builders. Other versions and resource pack overrides run normally.
+public static class Presentation
+{
+    private static readonly Guid Wrath = new("90c999de-75fd-46fe-aa1b-fbfc3e5f4dbe");
+    private static readonly Guid Cursor = new("90870a18-a39d-4b21-ae34-54a3e566d8be");
+    private const string Flight = "CalamityMod.UI.FlightBar";
+    private const string Constellations = "NoxusBoss.Core.Graphics.TentInterior.ConstellationsRegistry";
+    private const string Planet = "NoxusBoss.Content.NPCs.Bosses.Avatar.Projectiles.StolenPlanetoid";
+    private const string PlanetPath = "Assets/Textures/Content/NPCs/Bosses/Avatar/Projectiles/StolenPlanetoid_";
+    private static readonly string[] Variants = { "Forest", "Desert", "Snow", "Crimson", "Marble", "Ogscule" };
+    private static readonly Func<AssetRepository, string, IContentSource> Source = typeof(AssetRepository)
+        .GetMethod("FindSourceForAsset", BindingFlags.Instance | BindingFlags.NonPublic)
+        .CreateDelegate<Func<AssetRepository, string, IContentSource>>();
+    private static readonly List<ILHook> hooks = new();
+    private static ModSystem flight;
+    private static Mod wrath;
+    private static bool queued;
+    private static bool flightReady;
+    private static readonly bool Audit = Environment.GetCommandLineArgs().Contains("-auditload");
+
+    private static bool Original(Mod mod, string path) => mod.RootContentSource is TModContentSource &&
+        ReferenceEquals(Source(mod.Assets, path.Replace('/', Path.DirectorySeparatorChar)), mod.RootContentSource);
+
+    // The pinned mod samples the alpha channel every eight pixels from the
+    // bottom and centers the result. Do the same on the packed raw images;
+    // -auditload compares these bytes to the original GPU readback path.
+    internal static void Compile(Guid version, TmodFile file, byte[] key)
+    {
+        if (version != Wrath || StartupCache.Current.Read("planet-maps", 1 << 20, key) != null) return;
+        using var data = new MemoryStream();
+        using var writer = new BinaryWriter(data);
+        foreach (string variant in Variants) {
+            using var input = file.GetStream(PlanetPath + variant + ".rawimg", true);
+            byte[] pixels = Terraria.ModLoader.IO.ImageIO.ReadRaw(input, out int width, out int height);
+            int[] heights = new int[width / 8];
+            for (int x = 0; x < heights.Length; x++) {
+                for (int y = height - 1; y >= 0; y -= 8) {
+                    if (pixels[(width * y + x * 8) * 4 + 3] != 0) continue;
+                    heights[x] = y;
+                    break;
+                }
+            }
+            int average = (int)heights.Average();
+            writer.Write(heights.Length);
+            foreach (int value in heights) writer.Write(value - average);
+        }
+        StartupCache.Current.Save("planet-maps", data.ToArray(), key);
+        Console.WriteLine($"Forge: prepared {Variants.Length} Avatar topography maps");
+    }
+
+    public static void LoadSystem(ModSystem system)
+    {
+        if (FixedPack.Active() && !Main.dedServ) {
+            var type = system.GetType();
+            var id = type.Module.ModuleVersionId;
+            if (id == CalamityPlan.Version && type.FullName == Flight) {
+                // Keep the state reset in OnModLoad; construct the six textures at first draw.
+                var draw = type.GetMethod("Draw", BindingFlags.Public | BindingFlags.Static);
+                hooks.Add(new ILHook(draw, il => new ILCursor(il).EmitDelegate<Action>(EnsureFlight)));
+                type.GetMethod("Reset", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
+                flight = system;
+                flightReady = false;
+                FastLoad.Mark("Deferred flight UI until first draw");
+                return;
+            }
+            if (id == Wrath && type.FullName == Constellations && Original(system.Mod, "Assets/Textures/Constellations/XerocEye")) {
+                var cache = StartupCache.Current;
+                var geometry = (IDictionary)type.GetField("Constellations").GetValue(null);
+                var saved = cache.Read("constellations", 1 << 20);
+                if (saved != null && !Audit) {
+                    RestoreStars(geometry, saved);
+                    FastLoad.Mark("Snapshot restored constellation geometry without GPU readback");
+                } else {
+                    system.OnModLoad();
+                    var data = Stars(geometry);
+                    var restored = (IDictionary)Activator.CreateInstance(geometry.GetType());
+                    RestoreStars(restored, saved ?? data);
+                    if (!data.AsSpan().SequenceEqual(Stars(restored))) throw new InvalidDataException("Constellation snapshot differs");
+                    cache.Save("constellations", data);
+                }
+                return;
+            }
+        }
+        system.OnModLoad();
+    }
+
+    private static void EnsureFlight()
+    {
+        if (flight == null) return;
+        flight.OnModLoad();
+        flight = null;
+    }
+
+    public static void EnterWorld(int player)
+    {
+        if (flight == null || flightReady || player != Main.myPlayer) return;
+        flightReady = true;
+        foreach (string suffix in new[] { "Border", "Anim", "", "BorderDisabled", "BorderInfinite", "BorderReduced" })
+            flight.Mod.Assets.Request<Texture2D>("UI/FlightBar/FlightBar" + suffix, AssetRequestMode.AsyncLoad);
+    }
+
+    public static bool Defer(string mod, string path) => FixedPack.Active() &&
+        (mod == "CalamityMod" && path.StartsWith("UI/FlightBar/FlightBar", StringComparison.Ordinal) &&
+            ModLoader.GetMod(mod)?.Code.ManifestModule.ModuleVersionId == CalamityPlan.Version ||
+         mod == "NoxusBoss" && wrath != null && (path.StartsWith(PlanetPath, StringComparison.Ordinal) || path.StartsWith("Assets/Textures/Constellations/", StringComparison.Ordinal)));
+
+    // The pinned cursor reads an unused Color[] immediately before FromTexture2D
+    // reads the same pixels again. Keep the latter, and all SDL cursor handling.
+    private static void RemoveUnusedRead(ILContext il)
+    {
+        var code = il.Instrs;
+        var read = code.FirstOrDefault(i => i.Offset == 0x3b && i.Operand is Mono.Cecil.MethodReference call && call.Name == "GetData");
+        var start = code.FirstOrDefault(i => i.Offset == 0x17);
+        if (read == null || start == null || start.OpCode != Mono.Cecil.Cil.OpCodes.Ldarg_0 ||
+            !code.Any(i => i.Operand is Mono.Cecil.MethodReference from && from.Name == "FromTexture2D")) return;
+        for (var i = start; i != read.Next; i = i.Next) {
+            i.OpCode = Mono.Cecil.Cil.OpCodes.Nop;
+            i.Operand = null;
+        }
+        FastLoad.Mark("Deferred cursor readback to the actual SDL upload");
+    }
+
+    internal static void Prepare(Mod mod)
+    {
+        if (!FixedPack.Active()) return;
+        if (mod.Code.ManifestModule.ModuleVersionId == Cursor) {
+            var draw = mod.Code.GetType("OptimizedCursor.Common.Systems.CursorRenderSystem", true)
+                .GetMethod("Draw", BindingFlags.Instance | BindingFlags.NonPublic);
+            if (!DetourManager.GetDetourInfo(draw).IsDetoured) hooks.Add(new ILHook(draw, RemoveUnusedRead));
+        }
+        if (mod.Code.ManifestModule.ModuleVersionId != Wrath || !Variants.All(v => Original(mod, PlanetPath + v))) return;
+        var type = mod.Code.GetType(Planet, true);
+        var method = type.GetMethod("SetStaticDefaults");
+        if (DetourManager.GetDetourInfo(method).IsDetoured) return;
+        var table = (IDictionary)type.GetField("PlanetoidTopographyTable").GetValue(null);
+        byte[] key = Forge.Bind(System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(mod.Code));
+        var saved = StartupCache.Current.Read("planet-maps", 1 << 20, key);
+        wrath = mod;
+        hooks.Add(new ILHook(method, il => {
+            var cursor = new ILCursor(il);
+            cursor.GotoNext(i => i.MatchCall(type, "GenerateTopographyMaps"));
+            var end = cursor.Next.Next;
+            cursor.Index++;
+            if (saved != null && !Audit) {
+                // Preserve LazyAsset construction and DrawScreenCheckFluff. Only
+                // skip the synchronous texture readback and topography calculation.
+                cursor.GotoPrev(MoveType.Before, i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ldsfld &&
+                    i.Operand is Mono.Cecil.FieldReference field && field.Name == "<>9__39_0");
+                cursor.EmitDelegate<Action>(() => RestoreMaps(table, saved));
+                cursor.Emit(Mono.Cecil.Cil.OpCodes.Br, end);
+            } else {
+                cursor.EmitDelegate<Action>(() => {
+                    byte[] data = Maps(table);
+                    var restored = (IDictionary)Activator.CreateInstance(table.GetType());
+                    RestoreMaps(restored, saved ?? data);
+                    if (!data.AsSpan().SequenceEqual(Maps(restored))) throw new InvalidDataException("Planetoid snapshot differs");
+                    StartupCache.Current?.Save("planet-maps", data, key);
+                });
+            }
+        }));
+        if (saved != null && !Audit) FastLoad.Mark("Deferred Avatar textures; restoring validated topography");
+    }
+
+    public static void PredictBoss(NPC npc)
+    {
+        if (queued || wrath == null || npc.ModNPC?.Mod != wrath || Main.gameMenu) return;
+        if (npc.ModNPC.Name is not ("AvatarRift" or "AvatarOfEmptiness")) return;
+        queued = true;
+        foreach (string variant in Variants) {
+            wrath.Assets.Request<Texture2D>(PlanetPath + variant, AssetRequestMode.AsyncLoad);
+            if (variant != "Marble") wrath.Assets.Request<Texture2D>(PlanetPath + variant + "Trees", AssetRequestMode.AsyncLoad);
+        }
+    }
+
+    private static object Variant(IDictionary table, int id) => Enum.ToObject(table.GetType().GenericTypeArguments[0], id);
+    private static byte[] Maps(IDictionary table)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        for (int i = 0; i < Variants.Length; i++) {
+            var heights = (int[])table[Variant(table, i)];
+            writer.Write(heights.Length);
+            foreach (var height in heights) writer.Write(height);
+        }
+        return stream.ToArray();
+    }
+    private static void RestoreMaps(IDictionary table, byte[] data)
+    {
+        using var reader = new BinaryReader(new MemoryStream(data, false));
+        for (int i = 0; i < Variants.Length; i++) {
+            int size = reader.ReadInt32();
+            if (size is < 1 or > 8192) throw new InvalidDataException("Invalid planetoid dimensions");
+            var heights = new int[size];
+            for (int j = 0; j < size; j++) heights[j] = reader.ReadInt32();
+            table[Variant(table, i)] = heights;
+        }
+    }
+    private static byte[] Stars(IDictionary table)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        void Write(Vector2 v) { writer.Write(v.X); writer.Write(v.Y); }
+        foreach (DictionaryEntry row in table) {
+            var type = row.Value.GetType();
+            writer.Write((string)row.Key);
+            Write((Vector2)type.GetField("Area").GetValue(row.Value));
+            var points = (List<Vector2>)type.GetField("StarPoints").GetValue(row.Value);
+            writer.Write(points.Count);
+            foreach (var point in points) Write(point);
+            var lines = (List<LineSegment>)type.GetField("Lines").GetValue(row.Value);
+            writer.Write(lines.Count);
+            foreach (var line in lines) { Write(line.Start); Write(line.End); }
+        }
+        return stream.ToArray();
+    }
+    private static void RestoreStars(IDictionary table, byte[] data)
+    {
+        using var input = new BinaryReader(new MemoryStream(data, false));
+        Vector2 Read() => new(input.ReadSingle(), input.ReadSingle());
+        while (input.BaseStream.Position < data.Length) {
+            var key = input.ReadString();
+            var area = Read();
+            var points = new List<Vector2>();
+            var lines = new List<LineSegment>();
+            for (int i = input.ReadInt32(); i > 0; i--) points.Add(Read());
+            for (int i = input.ReadInt32(); i > 0; i--) lines.Add(new LineSegment(Read(), Read()));
+            table[key] = Activator.CreateInstance(table.GetType().GenericTypeArguments[1], area, points, lines);
+        }
+    }
+
+    internal static void Clear()
+    {
+        foreach (var hook in hooks) hook.Dispose();
+        hooks.Clear();
+        flight = null;
+        wrath = null;
+        queued = false;
+    }
+}

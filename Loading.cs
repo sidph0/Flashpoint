@@ -70,38 +70,10 @@ public static class Loading
     }
 
     // Only the assembly and metadata preparation phase runs out of order. Keep
-    // the first load serial and preserve tML's ordering for forward weak references.
+    // the first load serial and preserve tML's ordering for cyclic weak references.
     public static void Schedule(int[][] parents, int start, Action<int> prepare, CancellationToken token)
     {
-        int n = parents.Length;
-        var dependents = new List<int>[n];
-        var remaining = new int[n];
-        var ready = new Queue<int>();
-        for (int i = start; i < n; i++) {
-            foreach (int p in parents[i]) {
-                if (p < start) continue;
-                if (p >= i) {
-                    for (int j = start; j < n; j++) { token.ThrowIfCancellationRequested(); prepare(j); }
-                    return;
-                }
-                (dependents[p] ??= new()).Add(i);
-                remaining[i]++;
-            }
-            if (remaining[i] == 0) ready.Enqueue(i);
-        }
-        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount), CancellationToken = token };
-        while (ready.Count != 0) {
-            token.ThrowIfCancellationRequested();
-            var wave = ready.ToArray();
-            ready.Clear();
-            if (wave.Length == 1) prepare(wave[0]);
-            else Parallel.ForEach(wave, options, prepare);
-            foreach (int i in wave) {
-                if (dependents[i] == null) continue;
-                foreach (int child in dependents[i])
-                    if (--remaining[child] == 0) ready.Enqueue(child);
-            }
-        }
+        CriticalPath.Run(parents, start, prepare, token);
     }
 
     // Pure type inspection only. Attribute constructors, user code, stable sorting
@@ -192,6 +164,7 @@ public static class Loading
     public static void Clear()
     {
         ItemTemplates.Finish();
+        ContentDatabase.Finish();
         StartupCache.Reset();
         English.Clear();
     }

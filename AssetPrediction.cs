@@ -60,6 +60,7 @@ public sealed class AssetPrediction
                 long id = ((long)index << 32) | (uint)entry.Offset;
                 if (!previous.Contains(id) || !Eligible(entry) || entry.Length > Budget - bytes) continue;
                 string path = entry.Name[..^7];
+                if (Presentation.Defer(mod.Name, path)) continue;
                 assets.Request<Texture2D>(path, AssetRequestMode.AsyncLoad);
                 queued.Add(id);
                 bytes += entry.Length;

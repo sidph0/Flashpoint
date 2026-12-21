@@ -84,6 +84,7 @@ public static class Startup
     public static void BeginDiscovery()
     {
         if (Main.dedServ || discovery != null) return;
+        StartupCache.BeginRead();
         string folder = ModLoader.ModPath;
         discovery = Task.Run(() => {
             try {
