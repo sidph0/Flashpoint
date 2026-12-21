@@ -20,6 +20,7 @@ public static class AudioReplay
     private static readonly Dictionary<int, double> durations = new();
     private static Hook dialogue;
     private static int hits;
+    private static System.Threading.Tasks.Task<byte[]> ambience;
     private static readonly bool Audit = Array.IndexOf(Environment.GetCommandLineArgs(), "-auditload") >= 0;
     private const int MaxPcm = 64 << 20;
 
@@ -96,7 +97,19 @@ public static class AudioReplay
 
     internal static void Bind(Mod mod, TmodFile file, StartupCache cache)
     {
-        if (!FixedPack.Active() || mod.Code.ManifestModule.ModuleVersionId != Crossmod) return;
+        if (!FixedPack.Active()) return;
+        var version = mod.Code.ManifestModule.ModuleVersionId;
+        if (version == Presentation.Wrath) {
+            var key = Forge.Key(file);
+            ambience = System.Threading.Tasks.Task.Run(() => cache.Read("avatar.pcm", MaxPcm + 8, key));
+            // These loops are loaded synchronously by AvatarOfEmptiness during
+            // SetStaticDefaults. Use the normal asset source, including overrides.
+            foreach (string loop in new[] { "ElectricityAmbience", "RiftAmbientLoop", "SuctionLoop" }) {
+                string path = "Assets/Sounds/Custom/Avatar/" + loop;
+                if (file.HasFile(path + ".ogg")) mod.Assets.Request<SoundEffect>(path, ReLogic.Content.AssetRequestMode.AsyncLoad);
+            }
+        }
+        if (version != Crossmod) return;
         var table = cache.Read("voice.lengths", 1 << 20, Forge.Key(file));
         if (table == null || table.Length == 0 || table.Length % 12 != 0) return;
         var method = mod.Code.GetType("FargowiltasCrossmod.Content.Calamity.Bosses.ExoMechs.Draedon.Dialogue.DraedonSubtitle", true)
@@ -128,7 +141,7 @@ public static class AudioReplay
     public static SoundEffect Restore(Stream stream)
     {
         if (!requests.TryGetValue(stream, out var request) || request.File.Name != "NoxusBoss") return null;
-        var pcm = StartupCache.Current?.Read("avatar.pcm", MaxPcm + 8, Forge.Key(request.File));
+        var pcm = ambience?.GetAwaiter().GetResult();
         if (pcm == null || pcm.Length <= 8) return null;
         int size = pcm.Length - 8;
         int rate = BitConverter.ToInt32(pcm, size), channels = BitConverter.ToInt32(pcm, size + 4);
@@ -142,6 +155,7 @@ public static class AudioReplay
 
     internal static void Finish()
     {
+        ambience = null;
         dialogue?.Dispose();
         dialogue = null;
         if (hits != 0) FastLoad.Mark($"Replayed {hits} dialogue durations");

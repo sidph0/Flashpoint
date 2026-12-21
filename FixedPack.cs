@@ -33,8 +33,10 @@ public static class FixedPack
         if (!Enabled || requested != ReLogic.Content.AssetRequestMode.ImmediateLoad) return requested;
         // Readers marshal graphics work back to the main thread. Limit pending
         // files while it is still inside LoadTextures, before Draw can pump them.
-        if (Main.Assets.PendingAssets >= 64) Main.Assets.TransferCompletedAssets();
-        return Main.Assets.PendingAssets < 64 ? ReLogic.Content.AssetRequestMode.AsyncLoad : requested;
+        // Drain finished transfers before a full queue forces a synchronous load.
+        int pending = Main.Assets.PendingAssets;
+        if (pending >= 48) Main.Assets.TransferCompletedAssets();
+        return pending < 64 || Main.Assets.PendingAssets < 64 ? ReLogic.Content.AssetRequestMode.AsyncLoad : requested;
     }
     public static bool RequireRestart(bool network)
     {

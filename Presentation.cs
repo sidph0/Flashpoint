@@ -153,9 +153,43 @@ public static class Presentation
         FastLoad.Mark("Deferred cursor readback to the actual SDL upload");
     }
 
+    private static readonly Guid Storage = new("06175f1a-32f6-4ff9-922a-8805e8cd9c60");
+
+    // MagicCache appends one recipe at a time, including its group expansions.
+    // For distinct input objects, a duplicate can only be the last append.
+    private static void IndexIngredients(ILContext il)
+    {
+        var contains = il.Instrs.Single(i => i.Offset == 0x28f && i.Operand is Mono.Cecil.MethodReference method && method.Name == "Contains");
+        var unique = new Mono.Cecil.Cil.VariableDefinition(il.Import(typeof(bool)));
+        il.Body.Variables.Add(unique);
+        var cursor = new ILCursor(il);
+        cursor.Goto(il.Instrs.Single(i => i.Offset == 0x15e), MoveType.Before);
+        cursor.Emit(Mono.Cecil.Cil.OpCodes.Dup);
+        cursor.EmitDelegate<Func<Recipe[], bool>>(recipes => new HashSet<Recipe>(recipes).Count == recipes.Length);
+        cursor.Emit(Mono.Cecil.Cil.OpCodes.Stloc, unique);
+        cursor.Goto(contains, MoveType.Before);
+        cursor.Remove();
+        cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldloc, unique);
+        cursor.EmitDelegate<Func<List<Recipe>, Recipe, bool, bool>>(ContainsIngredient);
+    }
+
+    public static bool ContainsIngredient(List<Recipe> recipes, Recipe recipe, bool unique)
+    {
+        bool result = unique ? recipes.Count != 0 && recipes[^1] == recipe : recipes.Contains(recipe);
+        if (Audit && result != recipes.Contains(recipe)) throw new InvalidDataException("Magic Storage ingredient order changed");
+        return result;
+    }
+
     internal static void Prepare(Mod mod)
     {
         if (!FixedPack.Active()) return;
+        if (mod.Code.ManifestModule.ModuleVersionId == Storage) {
+            var build = mod.Code.GetType("MagicStorage.Common.Systems.MagicCache", true).GetMethod("PostSetupRecipes");
+            if (!DetourManager.GetDetourInfo(build).IsDetoured) {
+                hooks.Add(new ILHook(build, IndexIngredients));
+                FastLoad.Mark("Magic Storage: indexed ingredient group expansion");
+            }
+        }
         if (mod.Code.ManifestModule.ModuleVersionId == Cursor) {
             var draw = mod.Code.GetType("OptimizedCursor.Common.Systems.CursorRenderSystem", true)
                 .GetMethod("Draw", BindingFlags.Instance | BindingFlags.NonPublic);

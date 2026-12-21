@@ -56,7 +56,10 @@ public sealed class HookPreparation : IDisposable
             }
         }
         workers = saved == null || saved.Length % sizeof(int) != 0 ? Task.CompletedTask :
-            Task.Run(() => Parallel.For(0, saved.Length / sizeof(int),
+            // The plan is sorted by cost. Distribute its expensive head across
+            // workers instead of partitioning the array into contiguous ranges.
+            Task.Run(() => Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(
+                System.Linq.Enumerable.Range(0, saved.Length / sizeof(int)), EnumerablePartitionerOptions.NoBuffering),
                 new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 4, 1, 3) }, i => {
                     if (stop.IsCancellationRequested) return;
                     int token = BitConverter.ToInt32(saved, i * sizeof(int));
