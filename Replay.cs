@@ -22,8 +22,8 @@ public static class Replay
     {
         Clear();
         Complete = false;
-        recording = FixedPack.Active();
-        if (recording) GlobalPlan.Begin();
+        if (FixedPack.Active()) GlobalPlan.Begin();
+        recording = FixedPack.Active() && Audit;
     }
 
     public static void Clear()

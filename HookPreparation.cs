@@ -13,7 +13,7 @@ using Terraria.ModLoader;
 // every detour and executes its manipulators synchronously in registration order.
 public sealed class HookPreparation : IDisposable
 {
-    internal const int Limit = 96;
+    internal const int Limit = 384;
     private static readonly Module Engine = typeof(Mod).Module;
     private static readonly ConditionalWeakTable<DynamicMethodDefinition, MethodInfo> Generated = new();
     private readonly ConcurrentDictionary<MethodBase, DynamicMethodDefinition> ready = new();
@@ -67,7 +67,11 @@ public sealed class HookPreparation : IDisposable
                         var start = Stopwatch.GetTimestamp();
                         var definition = new DynamicMethodDefinition(target);
                         try {
-                            Generated.Add(definition, definition.Generate());
+                            var method = definition.Generate();
+                            // Generate emits IL but the detour thread otherwise pays for
+                            // the dynamic method's first native compilation synchronously.
+                            if (FixedPack.Active()) MonoMod.Core.Platforms.PlatformTriple.Current.Compile(method);
+                            Generated.Add(definition, method);
                             costs.TryAdd(token, Stopwatch.GetTimestamp() - start);
                             if (predicted.Contains(token)) {
                                 long begin = Stopwatch.GetTimestamp();
@@ -115,7 +119,7 @@ public sealed class HookPreparation : IDisposable
         long start = Stopwatch.GetTimestamp();
         var generated = definition.Generate();
         long elapsed = Stopwatch.GetTimestamp() - start;
-        if (elapsed >= Stopwatch.Frequency / 1000)
+        if (elapsed >= Stopwatch.Frequency / 10000)
             plan.costs[definition.OriginalMethod.MetadataToken] = elapsed;
         return generated;
     }

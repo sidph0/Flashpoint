@@ -67,7 +67,8 @@ public static class Startup
     [ThreadStatic] private static object workshop;
     [ThreadStatic] private static bool checking;
     public static void BeginMenu() => checking = Main.menuMode == 10002;
-    public static void EndMenu() { checking = false; workshop = null; }
+    public static void EndMenu() { checking = false; workshop = null; WorkshopPages.End(); }
+    internal static bool CheckingWorkshop => checking && !FixedPack.Collectible();
     public static object Snapshot() => checking ? workshop : null;
     public static void Remember(object result) { if (checking) workshop = result; }
 
@@ -86,6 +87,7 @@ public static class Startup
     public static void BeginDiscovery()
     {
         if (Main.dedServ || discovery != null) return;
+        if (!FixedPack.Collectible()) FontPreparation.Start(Main.instance.Content.RootDirectory);
         StartupCache.BeginRead();
         FixedPack.PrepareEarly();
         string folder = ModLoader.ModPath;

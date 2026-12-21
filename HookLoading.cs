@@ -12,6 +12,30 @@ using Terraria.ModLoader;
 
 public static class OperandCache
 {
+    // Branches and switches in a single MonoMod clone refer to the same
+    // instruction list. Do not scan that entire list for each branch target.
+    public static int Position(Mono.Collections.Generic.Collection<Instruction> source, Instruction target,
+        ref Dictionary<Instruction, int> positions)
+    {
+        if (source.Count < 128 || target == null) return source.IndexOf(target);
+        if (positions == null) {
+            positions = new(source.Count, ReferenceEqualityComparer.Instance);
+            for (int i = 0; i < source.Count; i++) positions.TryAdd(source[i], i);
+        }
+        return positions.GetValueOrDefault(target, -1);
+    }
+
+    public static OpCode LongForm(OpCode opcode) => opcode.Code switch {
+        Code.Br_S => OpCodes.Br, Code.Brfalse_S => OpCodes.Brfalse, Code.Brtrue_S => OpCodes.Brtrue,
+        Code.Beq_S => OpCodes.Beq, Code.Bge_S => OpCodes.Bge, Code.Bgt_S => OpCodes.Bgt,
+        Code.Ble_S => OpCodes.Ble, Code.Blt_S => OpCodes.Blt, Code.Bne_Un_S => OpCodes.Bne_Un,
+        Code.Bge_Un_S => OpCodes.Bge_Un, Code.Bgt_Un_S => OpCodes.Bgt_Un,
+        Code.Ble_Un_S => OpCodes.Ble_Un, Code.Blt_Un_S => OpCodes.Blt_Un, Code.Leave_S => OpCodes.Leave,
+        Code.Ldarg_S => OpCodes.Ldarg, Code.Ldarga_S => OpCodes.Ldarga, Code.Starg_S => OpCodes.Starg,
+        Code.Ldloc_S => OpCodes.Ldloc, Code.Ldloca_S => OpCodes.Ldloca, Code.Stloc_S => OpCodes.Stloc,
+        Code.Ldc_I4_S => OpCodes.Ldc_I4,
+        _ => opcode
+    };
     public static Type ResolveType(Module module, int token, Type[] types, Type[] methods, ref Dictionary<int, Type> cache)
     {
         cache ??= new();

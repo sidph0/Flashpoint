@@ -40,6 +40,7 @@ public static class Forge
         return key;
     }
 
+    internal static byte[] Key(TmodFile file) => Keys.TryGetValue(file, out var key) ? key : null;
     public static string Slot(TmodFile file) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(file.Name)));
 
     internal static byte Describe(Type type, Type hook)
@@ -139,6 +140,7 @@ public static class Forge
             if (Keys.TryGetValue(file, out var key)) {
                 ContentDatabase.Compile(mod, file, key);
                 Presentation.Compile(mod.Mvid, file, key);
+                AudioReplay.Compile(file, mod.Mvid, StartupCache.Current, key);
                 HookPlan.Compile(mod, engine, file, key);
             }
             foreach (var member in mod.GetMemberReferences()) {

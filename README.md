@@ -32,7 +32,7 @@ Fixed packs keep a local data snapshot in `Client/StartupCache/warm.bin`. It con
 
 ## Registration and entity diagnostics
 
-Fixed mode records registration in `Client/StartupCache/registration` and replays it into a separate registry. It checks live type identity, owners, numeric IDs and entity links; it never replaces the live registry or skips unknown callbacks. `-auditload` adds per-predicate timings and compares static applicability masks against the actual item, NPC and projectile predicates. Mutable predicates run live. Forge builds local typed factory assemblies for `-generatedregistration` in fixed mode. Rebuild fixed packs after upgrading Flashpoint. Keep the generated `.factories` and all diagnostic files private.
+In fixed mode, `-auditload` records registration in `Client/StartupCache/registration` and replays it into a separate registry. It checks live type identity, owners, numeric IDs and entity links; it never replaces the live registry or skips unknown callbacks. It also compares static applicability masks and prepared audio with the original calculations. Normal launches skip this diagnostic registry. Mutable predicates run live. Forge builds local typed factory assemblies for `-generatedregistration` in fixed mode. Rebuild fixed packs after upgrading Flashpoint. Keep the generated `.factories`, audio cache and all diagnostic files private.
 
 ## Optional engine precompilation
 

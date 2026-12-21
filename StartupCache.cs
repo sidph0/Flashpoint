@@ -33,6 +33,7 @@ public sealed class StartupCache
         var file = Loading.FileOf(context);
         AssetIndex.Bind(mod.RootContentSource, file);
         Presentation.Prepare(mod);
+        AudioReplay.Bind(mod, file, cache);
         cache.Prediction.Prepare(mod, file, cache.ids[file]);
     }
     public int TextureHits => hits;
@@ -49,6 +50,7 @@ public sealed class StartupCache
     {
         var cache = Current;
         Current = null;
+        AudioReplay.Finish();
         cache?.Hooks?.Dispose();
     }
 
@@ -158,6 +160,8 @@ public sealed class StartupCache
     public static Stream Open(TmodFile file, TmodFile.FileEntry entry, bool independent)
     {
         var cache = Current;
+        if (cache != null && FixedPack.Active() && (entry.Name.EndsWith(".ogg", StringComparison.Ordinal) || entry.Name.EndsWith(".wav", StringComparison.Ordinal)))
+            return AudioReplay.Track(file, entry, file.GetStream(entry, independent));
         if (cache == null || !independent || !file.IsOpen || !entry.IsCompressed ||
             entry.Length is < 12 or > 1048576 || !entry.Name.EndsWith(".rawimg", StringComparison.Ordinal) ||
             !cache.ids.TryGetValue(file, out int index)) return file.GetStream(entry, independent);

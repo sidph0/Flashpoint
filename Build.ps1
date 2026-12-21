@@ -48,6 +48,9 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
 $sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan','CriticalPath','ContentDatabase','Presentation','Snapshot') { "$PSScriptRoot\$name.cs" }
 $sources += foreach ($name in 'Replay','FactoryCompiler','GlobalPlan','Ingredients') { "$PSScriptRoot\$name.cs" }
+$sources += "$PSScriptRoot\AudioReplay.cs", "$PSScriptRoot\FontPreparation.cs", "$PSScriptRoot\WorkshopPages.cs"
+$refs += "$steam\Libraries\steamworks.net.anycpu\2025.162.4\lib\net8.0\Steamworks.NET.dll"
+$refs += "$steam\Libraries\NVorbis\0.10.0.3\NVorbis.dll"
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -136,8 +139,72 @@ try {
         $il = $copyIL.Body.GetILProcessor()
         $il.InsertAfter($readBytes, $il.Create([OpCodes]::Ldarg_0))
         $il.InsertAfter($readBytes.Next, $il.Create([OpCodes]::Call, $utils.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq SourceBytes)))))
+        # Reuse one instruction index per method-body clone for branches, switch
+        # labels and exception handlers. Never carry offsets into another clone.
+        $position = $utils.ImportReference((One ($helper.GetType('OperandCache').Methods | Where-Object Name -eq Position)))
+        $closure = $utils.GetType('MonoMod.Utils.Extensions/<>c__DisplayClass62_0')
+        $map = [FieldDefinition]::new('positions', [Mono.Cecil.FieldAttributes]::Public, $position.Parameters[2].ParameterType.ElementType)
+        $closure.Fields.Add($map)
+        $bodyClone = One ($utils.GetType('MonoMod.Utils.Extensions').Methods | Where-Object { $_.Name -eq 'Clone' -and $_.ReturnType.Name -eq 'MethodBody' })
+        foreach ($method in @($bodyClone) + @($closure.Methods)) {
+            $il = $method.Body.GetILProcessor()
+            foreach ($op in @($method.Body.Instructions)) {
+                if ($op.OpCode.OperandType -eq 'ShortInlineBrTarget') {
+                    $op.OpCode = [OpCodes].GetField($op.OpCode.Code.ToString().Replace('_S','')).GetValue($null)
+                }
+                if ($op.Operand -notlike '*Collection*<Mono.Cecil.Cil.Instruction>::IndexOf(*)') { continue }
+                $self = if ($method -eq $bodyClone) { [OpCodes]::Ldloc_0 } else { [OpCodes]::Ldarg_0 }
+                $il.InsertBefore($op, $il.Create($self))
+                $il.InsertBefore($op, $il.Create([OpCodes]::Ldflda, $map))
+                $op.OpCode = [OpCodes]::Call
+                $op.Operand = $position
+            }
+        }
+        $longOp = $utils.ImportReference((One ($helper.GetType('OperandCache').Methods | Where-Object Name -eq LongForm)))
+        foreach ($op in ($generate.Body.Instructions | Where-Object { $_.Operand.Name -eq 'ToLongOp' })) { $op.Operand = $longOp }
         $utils.Write("$client\$monoMod", [WriterParameters]@{WriteSymbols=$true})
     } finally { $utils.Dispose() }
+
+    # Keep the selected XNB source authoritative. Only skip decompression for
+    # an identical payload and retain FNA's byte count check and reader.
+    $fnaPath = 'Libraries\FNA\1.0.0\FNA.dll'
+    if ((Get-FileHash "$steam\$fnaPath").Hash -ne '2492E30A5A5C9ECA69CE22554D82E3848B469FAADCBE541EFBAABFA275DE1709') { throw 'Unexpected FNA release' }
+    $fna = [ModuleDefinition]::ReadModule("$steam\$fnaPath", [ReaderParameters]@{AssemblyResolver=$resolver})
+    try {
+        $xnb = One ($fna.GetType('Microsoft.Xna.Framework.Content.ContentManager').Methods | Where-Object Name -eq GetContentReaderFromXnb)
+        $inflate = One ($xnb.Body.Instructions | Where-Object Offset -eq 0x77)
+        $validate = One ($xnb.Body.Instructions | Where-Object Offset -eq 0x129)
+        $il = $xnb.Body.GetILProcessor()
+        $allocate = One ($xnb.Body.Instructions | Where-Object Offset -eq 0x42)
+        $packed = One ($xnb.Body.Instructions | Where-Object Offset -eq 0x55)
+        $il.InsertBefore($inflate, $il.Create([OpCodes]::Ldloc_S, $xnb.Body.Variables[6]))
+        $il.InsertBefore($inflate, $il.Create([OpCodes]::Ldloc_S, $xnb.Body.Variables[4]))
+        $il.InsertBefore($inflate, $il.Create([OpCodes]::Call, $fna.ImportReference((One ($helper.GetType('FontPreparation').Methods | Where-Object Name -eq Restore)))))
+        $il.InsertBefore($inflate, $il.Create([OpCodes]::Stloc_S, $xnb.Body.Variables[5]))
+        $il.InsertBefore($inflate, $il.Create([OpCodes]::Ldloc_S, $xnb.Body.Variables[5]))
+        $il.InsertBefore($inflate, $il.Create([OpCodes]::Brtrue, $validate))
+        while ($allocate -ne $packed) {
+            $move = $allocate
+            $allocate = $move.Next
+            $il.Remove($move)
+            $il.InsertBefore($inflate, $move)
+        }
+        $fna.Write("$client\$fnaPath")
+    } finally { $fna.Dispose() }
+
+    $ogg = One ($engine.GetType('Terraria.ModLoader.Assets.OggReader').Methods | Where-Object Name -like '*FromStream')
+    $il = $ogg.Body.GetILProcessor()
+    $gate = One ($ogg.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Brfalse_S' -and $_.Operand.Offset -eq 0x21 })
+    $originalRead = $gate.Operand
+    $gate.Operand = $il.Create([OpCodes]::Ldarg_1)
+    $fallback = $il.Create([OpCodes]::Pop)
+    $il.InsertBefore($originalRead, $gate.Operand)
+    $il.InsertBefore($originalRead, $il.Create([OpCodes]::Call, (Hook Restore AudioReplay)))
+    $il.InsertBefore($originalRead, $il.Create([OpCodes]::Dup))
+    $il.InsertBefore($originalRead, $il.Create([OpCodes]::Brfalse_S, $fallback))
+    $il.InsertBefore($originalRead, $il.Create([OpCodes]::Unbox_Any, [TypeReference]$ogg.GenericParameters[0]))
+    $il.InsertBefore($originalRead, $il.Create([OpCodes]::Ret))
+    $il.InsertBefore($originalRead, $fallback)
 
     # Observe completed immediate requests only. Keep ReLogic's original graphics
     # thread synchronization, error handling and reader selection.
@@ -422,6 +489,9 @@ try {
         $il.InsertBefore($request, $il.Create([OpCodes]::Call, (Hook SplashTextureMode FixedPack)))
     }
     TimeCalls (One ($initializer.Methods | Where-Object Name -eq LoadAssetsWhileInInitialBlackScreen)) @('LoadFonts','LoadTextures','LoadRenderTargetAssets','LoadSounds')
+    $fonts = One ($initializer.Methods | Where-Object Name -eq LoadFonts)
+    $il = $fonts.Body.GetILProcessor()
+    $il.InsertBefore($fonts.Body.Instructions[-1], $il.Create([OpCodes]::Call, (Hook Finish FontPreparation)))
     # The graphics thread remains the only owner of FNA and Steam calls.
     $graphics = One ($main.Methods | Where-Object Name -eq LoadContent)
     $il = $graphics.Body.GetILProcessor()
@@ -813,6 +883,22 @@ try {
     $il = $menu.Body.GetILProcessor()
     $il.InsertBefore($chain, $il.Create([OpCodes]::Call, (Hook BeginMenu Startup)))
     $il.InsertAfter($chain, $il.Create([OpCodes]::Call, (Hook EndMenu Startup)))
+    # QueryItemsSynchronously retains the original result parsing and finally
+    # block. Only substitute the wait if a matching live page was delivered.
+    $query = $engine.GetType('Terraria.Social.Steam.WorkshopHelper/QueryHelper/AQueryInstance')
+    $pages = One ($query.Methods | Where-Object Name -eq QueryItemsSynchronously)
+    $waitPage = One ($pages.Body.Instructions | Where-Object { $_.Operand.Name -eq 'WaitForQueryResult' })
+    $beginPage = One ($pages.Body.Instructions | Where-Object Offset -eq 0x89)
+    $il = $pages.Body.GetILProcessor()
+    $next = $beginPage.Next
+    $fallback = $il.Create([OpCodes]::Ldarg_0)
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldfld, (One ($query.Fields | Where-Object Name -eq queryParameters))))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc_2))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Call, (Hook TryReceive WorkshopPages)))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Brfalse_S, $fallback))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Br, $waitPage.Next))
+    $il.InsertBefore($next, $fallback)
     $workshop = One ($organizer.Methods | Where-Object Name -eq FindWorkshopMods)
     $il = $workshop.Body.GetILProcessor()
     $first = $workshop.Body.Instructions[0]
@@ -914,6 +1000,10 @@ try {
     $call = One ($onLoad.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OnModLoad' })
     $call.OpCode = [OpCodes]::Call
     $call.Operand = Hook LoadSystem Presentation
+    $postSetup = One ($systems.Methods | Where-Object Name -eq PostSetupContent)
+    $call = One ($postSetup.Body.Instructions | Where-Object { $_.Operand.Name -eq 'PostSetupContent' -and $_.Operand.DeclaringType.Name -eq 'ModSystem' })
+    $call.OpCode = [OpCodes]::Call
+    $call.Operand = Hook PostSetup Presentation
     $recipeSetup = One ($load.Body.Instructions | Where-Object { $_.Operand.Name -eq 'SetupRecipes' })
     $il = $load.Body.GetILProcessor()
     $il.InsertBefore($recipeSetup, $il.Create([OpCodes]::Call, (Hook Begin RecipeItems)))

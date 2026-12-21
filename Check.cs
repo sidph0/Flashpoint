@@ -340,6 +340,17 @@ static class Check
         return method.Generate().CreateDelegate<Func<T, T[]>>()(value);
     }
 
+    static void CheckOpcodes()
+    {
+        var stockLong = typeof(MonoMod.Utils.DynamicMethodDefinition).Assembly.GetType("MonoMod.Utils.Extensions")
+            .GetMethod("ToLongOp", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+            .CreateDelegate<Func<Mono.Cecil.Cil.OpCode, Mono.Cecil.Cil.OpCode>>();
+        foreach (var field in typeof(Mono.Cecil.Cil.OpCodes).GetFields(BindingFlags.Static | BindingFlags.Public)) {
+            if (field.GetValue(null) is Mono.Cecil.Cil.OpCode op && stockLong(op) != OperandCache.LongForm(op))
+                throw new Exception("Different long opcode for " + op);
+        }
+    }
+
     static void CheckEmitter()
     {
         using var dmd = new MonoMod.Utils.DynamicMethodDefinition(typeof(Check).GetMethod(nameof(OperandSample), BindingFlags.Static | BindingFlags.NonPublic));
@@ -352,6 +363,57 @@ static class Check
         if (changed(-3) != 2 || original(-3) != 7) throw new Exception("Stale method after re-emitting a changed hook");
         if (!EmitDuplicate(17).SequenceEqual(new[] { 17, 17 }) || !EmitDuplicate("text").SequenceEqual(new[] { "text", "text" }))
             throw new Exception("Generic context leaked across clones");
+    }
+
+    static void CheckMedia()
+    {
+        using var wave = new MemoryStream();
+        using var w = new BinaryWriter(wave);
+        w.Write("RIFF"u8); w.Write(444); w.Write("WAVEfmt "u8); w.Write(16); w.Write((short)1); w.Write((short)2);
+        w.Write(48000); w.Write(192000); w.Write((short)4); w.Write((short)16); w.Write("data"u8); w.Write(408);
+        w.Write(new byte[408]);
+        wave.Position = 0;
+        if (AudioReplay.Duration(wave, 452) != 102d / 48000) throw new Exception("Wrong stereo sample duration");
+        wave.Position = 0;
+        if (AudioReplay.Duration(wave, 451) != null) throw new Exception("Truncated voice accepted");
+        wave.Position = wave.Length;
+        w.Write("LIST"u8); w.Write(4); w.Write("INFO"u8);
+        wave.Position = 4;
+        w.Write(456);
+        wave.Position = 0;
+        if (AudioReplay.Duration(wave, 464) != 102d / 48000) throw new Exception("Counted metadata as audio");
+        wave.Position = wave.Length;
+        w.Write("JUNK"u8); w.Write(8); w.Write(123L);
+        wave.Position = 4;
+        w.Write(472);
+        wave.Position = 0;
+        if (AudioReplay.Duration(wave, 480) != 102d / 48000) throw new Exception("Trailing chunks changed duration");
+        wave.Position = 4;
+        w.Write(456);
+        wave.SetLength(464);
+        wave.Position = 456;
+        w.Write(6);
+        wave.Position = 0;
+        if (AudioReplay.Duration(wave, 464) != null) throw new Exception("Invalid LIST length accepted");
+        wave.Position = 36;
+        w.Write("LIST"u8);
+        wave.Position = 0;
+        if (AudioReplay.Duration(wave, 464) != null) throw new Exception("Complex WAV failed to use original reader");
+
+        using var body = new MonoMod.Utils.DynamicMethodDefinition("Branches", typeof(int), new[] { typeof(bool) });
+        var il = body.GetILProcessor();
+        var jump = il.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_1);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Brtrue, jump);
+        for (int i = 0; i < 150; ++i) il.Emit(Mono.Cecil.Cil.OpCodes.Nop);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_0);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        il.Append(jump);
+        il.Emit(Mono.Cecil.Cil.OpCodes.Ret);
+        using var copy = new MonoMod.Utils.DynamicMethodDefinition(body);
+        var branch = copy.Generate().CreateDelegate<Func<bool, int>>();
+        if (branch(false) != 0 || branch(true) != 1) throw new Exception("Clone failed to preserve branch targets");
+        Console.WriteLine("Verified opcode expansion, indexed branches and PCM duration fallback");
     }
 
     static void CheckArchive()
@@ -788,6 +850,8 @@ static class Check
             CheckSnapshot();
             CheckRegistration();
             CheckArchive();
+            CheckOpcodes();
+            CheckMedia();
             CheckDaybreak();
             CheckHookBatch();
             CheckHookPreparation();

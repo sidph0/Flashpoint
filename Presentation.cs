@@ -20,7 +20,7 @@ using Terraria.ModLoader.Core;
 // geometry builders. Other versions and resource pack overrides run normally.
 public static class Presentation
 {
-    private static readonly Guid Wrath = new("90c999de-75fd-46fe-aa1b-fbfc3e5f4dbe");
+    internal static readonly Guid Wrath = new("90c999de-75fd-46fe-aa1b-fbfc3e5f4dbe");
     private static readonly Guid Cursor = new("90870a18-a39d-4b21-ae34-54a3e566d8be");
     private const string Flight = "CalamityMod.UI.FlightBar";
     private const string Constellations = "NoxusBoss.Core.Graphics.TentInterior.ConstellationsRegistry";
@@ -65,6 +65,20 @@ public static class Presentation
         }
         StartupCache.Current.Save("planet-maps", data.ToArray(), key);
         Console.WriteLine($"Forge: prepared {Variants.Length} Avatar topography maps");
+    }
+
+    // This version emits a chat notification and sound per color-effect key.
+    // Run its synchronous UI setup once on the owning thread rather than waiting
+    // for the next game tick for each sound. Keep the callback and its order.
+    private static readonly Guid BossTitles = new("2b1f78db-965e-41ef-a271-9b13187dcab5");
+    public static void PostSetup(ModSystem system)
+    {
+        if (FixedPack.Active() && !Main.dedServ && !AssetRepository.IsMainThread &&
+            system.GetType().Module.ModuleVersionId == BossTitles && system.GetType().FullName == "BossNameDisplay.BossTitleSystem") {
+            Main.RunOnMainThread(system.PostSetupContent).GetAwaiter().GetResult();
+            return;
+        }
+        system.PostSetupContent();
     }
 
     public static void LoadSystem(ModSystem system)
