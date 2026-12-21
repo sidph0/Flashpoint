@@ -31,6 +31,7 @@ function Compile($name, $target, $out, $refs, $extra = @()) {
 $refs = foreach ($lib in 'System.Private.CoreLib','System.Runtime','System.Threading.Tasks.Parallel','System.Threading','System.Console','System.Linq','System.Collections','System.Runtime.Loader','mscorlib','netstandard') { "$runtime\$lib.dll" }
 $refs += $original, $log, "$runtime\System.Security.Cryptography.dll", "$runtime\System.Text.Json.dll", "$steam\Libraries\FNA\1.0.0\FNA.dll", "$steam\Libraries\ReLogic\1.0.0\ReLogic.dll"
 $refs += "$runtime\System.Collections.Concurrent.dll", "$runtime\System.Linq.Expressions.dll", "$runtime\System.Diagnostics.Process.dll", "$runtime\System.ComponentModel.Primitives.dll"
+$refs += "$runtime\System.IO.MemoryMappedFiles.dll"
 $refs += "$runtime\System.Reflection.Emit.Lightweight.dll", "$runtime\System.Reflection.Emit.ILGeneration.dll", "$runtime\System.Reflection.Primitives.dll", "$runtime\System.Memory.dll"
 $monoMod = 'Libraries\monomod.utils\25.0.10\lib\net8.0\MonoMod.Utils.dll'
 if ((Get-FileHash "$steam\$monoMod").Hash -ne 'CDD4A988BE5ADF4603099458069158EB7D08C93880FF2E1A471908F73AECC2BC') {
@@ -52,6 +53,7 @@ $sources += "$PSScriptRoot\AudioReplay.cs", "$PSScriptRoot\FontPreparation.cs", 
 $refs += "$steam\Libraries\steamworks.net.anycpu\2025.162.4\lib\net8.0\Steamworks.NET.dll"
 $refs += "$steam\Libraries\NVorbis\0.10.0.3\NVorbis.dll"
 $sources += "$PSScriptRoot\PackPrograms.cs", "$PSScriptRoot\ResourcePlan.cs", "$PSScriptRoot\StoragePlan.cs"
+$sources += "$PSScriptRoot\ArrayPreparation.cs", "$PSScriptRoot\DiscoveryIndex.cs"
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -67,7 +69,7 @@ function One($items) {
     if (@($items).Count -ne 1 -or $null -eq $items) { throw 'Unexpected loader method layout.' }
     $items
 }
-function TimeCalls($method, $names, [switch]$Instance) {
+function TimeCalls($method, $names, [switch]$Instance, [switch]$AuditOnly, [int]$ReceiverArg = -1, [string]$Label = '') {
     $il = $method.Body.GetILProcessor()
     $start = Hook Begin LoadProfile
     $stop = Hook End LoadProfile
@@ -75,6 +77,11 @@ function TimeCalls($method, $names, [switch]$Instance) {
         $stop = Hook EndInstance LoadProfile
         $receiver = [VariableDefinition]::new($engine.TypeSystem.Object)
         $method.Body.Variables.Add($receiver)
+    }
+    if ($ReceiverArg -ge 0) { $stop = Hook EndInstance LoadProfile }
+    if ($AuditOnly) {
+        $start = Hook BeginMethod LoadProfile
+        $stop = Hook EndMethod LoadProfile
     }
     $ticks = [VariableDefinition]::new($start.ReturnType)
     $method.Body.Variables.Add($ticks)
@@ -98,8 +105,12 @@ function TimeCalls($method, $names, [switch]$Instance) {
         $il.InsertBefore($next, $il.Create([OpCodes]::Stloc, $ticks))
         $il.InsertBefore($next, $actual)
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $ticks))
-        $il.InsertBefore($next, $il.Create([OpCodes]::Ldstr, ($actual.Operand.DeclaringType.Name + '.' + $actual.Operand.Name)))
+        $key = if ($Label) { $Label } else { $actual.Operand.DeclaringType.Name + '.' + $actual.Operand.Name }
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldstr, $key))
         if ($Instance) { $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $receiver)) }
+        elseif ($ReceiverArg -eq 0) { $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0)) }
+        elseif ($ReceiverArg -eq 1) { $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_1)) }
+        elseif ($AuditOnly) { throw 'Missing audit receiver' }
         $il.InsertBefore($next, $il.Create([OpCodes]::Call, $stop))
     }
 }
@@ -135,11 +146,6 @@ try {
             $lookup.OpCode = [OpCodes]::Call
             $lookup.Operand = $replacement
         }
-        $copyIL = One ($utils.GetType('MonoMod.Utils.DynamicMethodDefinition').Methods | Where-Object Name -eq '_CopyMethodToDefinition')
-        $readBytes = One ($copyIL.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetILAsByteArray' })
-        $il = $copyIL.Body.GetILProcessor()
-        $il.InsertAfter($readBytes, $il.Create([OpCodes]::Ldarg_0))
-        $il.InsertAfter($readBytes.Next, $il.Create([OpCodes]::Call, $utils.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq SourceBytes)))))
         # Reuse one instruction index per method-body clone for branches, switch
         # labels and exception handlers. Never carry offsets into another clone.
         $position = $utils.ImportReference((One ($helper.GetType('OperandCache').Methods | Where-Object Name -eq Position)))
@@ -163,6 +169,15 @@ try {
         }
         $longOp = $utils.ImportReference((One ($helper.GetType('OperandCache').Methods | Where-Object Name -eq LongForm)))
         foreach ($op in ($generate.Body.Instructions | Where-Object { $_.Operand.Name -eq 'ToLongOp' })) { $op.Operand = $longOp }
+        $fix = One ($utils.GetType('MonoMod.Utils.Extensions').Methods | Where-Object Name -eq FixShortLongOps)
+        $fix.Body.Instructions.Clear()
+        $fix.Body.Variables.Clear()
+        $fix.DebugInformation.SequencePoints.Clear()
+        $fix.DebugInformation.Scope = $null
+        $il = $fix.Body.GetILProcessor()
+        $il.Emit([OpCodes]::Ldarg_0)
+        $il.Emit([OpCodes]::Call, $utils.ImportReference((One ($helper.GetType('OperandCache').Methods | Where-Object Name -eq NormalizeBranches))))
+        $il.Emit([OpCodes]::Ret)
         $utils.Write("$client\$monoMod", [WriterParameters]@{WriteSymbols=$true})
     } finally { $utils.Dispose() }
 
@@ -220,11 +235,28 @@ try {
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc_0))
         $il.InsertBefore($next, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Requested)))))
+        # Main-thread immediate loads can complete inside LoadAsset, without a blocking wait.
+        $loadAsset = One ($request.Body.Instructions | Where-Object { $_.Operand.Name -eq 'LoadAsset' })
+        $started = [VariableDefinition]::new($assets.TypeSystem.Int64)
+        $request.Body.Variables.Add($started)
+        $il.InsertBefore($loadAsset, $il.Create([OpCodes]::Ldarg_2))
+        $il.InsertBefore($loadAsset, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq StartLoad)))))
+        $il.InsertBefore($loadAsset, $il.Create([OpCodes]::Stloc, $started))
+        $next = $loadAsset.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $started))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Loaded)))))
         # Signal after the continuation is visible, never run it on the worker.
         $scheduler = $assets.GetType('ReLogic.Content.AssetRepository/ContinuationScheduler')
         $enqueue = One ($scheduler.Methods | Where-Object Name -eq OnCompleted)
         $queued = One ($enqueue.Body.Instructions | Where-Object { $_.Operand.Name -eq 'Enqueue' })
         $il = $enqueue.Body.GetILProcessor()
+        # The transfer queue and SafelyWaitForLoad can both invoke this same gate.
+        $once = One ($enqueue.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OnlyRunnableOnce' })
+        $il.InsertBefore($once, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($once, $il.Create([OpCodes]::Ldfld, (One ($scheduler.Fields | Where-Object Name -eq asset))))
+        $once.Operand = $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq UploadOnce)))
         $signal = $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq UploadQueued)))
         $il.InsertAfter($queued, $il.Create([OpCodes]::Call, $signal))
         $waiting = One ($assets.GetType('ReLogic.Content.AssetRepository').Methods | Where-Object Name -eq SafelyWaitForLoad)
@@ -236,7 +268,7 @@ try {
         $result = $complete.Next
         $il.InsertBefore($result, $il.Create([OpCodes]::Ldarg_0))
         $il.InsertBefore($result, $il.Create([OpCodes]::Ldarg_1))
-        $il.InsertBefore($result, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Requested)))))
+        $il.InsertBefore($result, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Blocked)))))
         # Don't wait an entire frame to drain a repository that has no assets or actions pending.
         $repo = $assets.GetType('ReLogic.Content.AssetRepository')
         $all = One ($repo.Methods | Where-Object Name -eq TransferAllAssets)
@@ -263,8 +295,11 @@ try {
         function BatchHook($name) { $rt.ImportReference((One ($helper.GetType('HookBatch').Methods | Where-Object Name -eq $name))) }
         $modify = One ($rt.GetType('MonoMod.RuntimeDetour.HookGen.HookEndpointManager').Methods | Where-Object { $_.Name -eq 'Modify' -and !$_.HasGenericParameters })
         $create = One ($modify.Body.Instructions | Where-Object { $_.Operand -like '*ILHook::.ctor(*' })
+        $il = $modify.Body.GetILProcessor()
+        $endpoints = One ($modify.DeclaringType.Fields | Where-Object Name -eq ILHooks)
+        $il.InsertBefore($create, $il.Create([OpCodes]::Ldsfld, $endpoints))
         $create.OpCode = [OpCodes]::Call
-        $create.Operand = BatchHook Create
+        $create.Operand = BatchHook Register
         $state = $rt.GetType('MonoMod.RuntimeDetour.DetourManager/ManagedDetourState')
         $add = One ($state.Methods | Where-Object Name -eq AddILHook)
         $il = $add.Body.GetILProcessor()
@@ -276,8 +311,8 @@ try {
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Call, (BatchHook Stage)))
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Brfalse_S, $rebuild))
         $il.InsertBefore($rebuild, $il.Create([OpCodes]::Leave, $return))
-        # Both entries retain their normal ownership and undo handles. Replay the
-        # first notification after the combined chain has compiled and the lock is released.
+        # Every entry keeps its own undo handle. Drain all earlier notifications
+        # in order at the original notification site after successful compilation.
         $previous = [VariableDefinition]::new($add.Parameters[0].ParameterType)
         $add.Body.Variables.Add($previous)
         $event = One ($add.Body.Instructions | Where-Object { $_.Operand.Name -eq 'InvokeILHookEvent' })
@@ -294,6 +329,7 @@ try {
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldfld, $event.Previous.Previous.Operand))
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $previous))
         $il.InsertBefore($next, $il.Create([OpCodes]::Call, $event.Operand))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Br_S, $notify))
         $il.InsertBefore($next, $normal)
         $rootNode = $rt.GetType('MonoMod.RuntimeDetour.DetourManager/RootManagedChainNode')
         $prepare = One ($rootNode.Methods | Where-Object Name -eq PrepareDetour)
@@ -303,7 +339,43 @@ try {
         $clone.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Clone)))
         $generate.OpCode = [OpCodes]::Call
         $generate.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Generate)))
+        # Keep custom factory clones authoritative. Both branches to IL_0089
+        # already load arg3 (the out IL); restore that load on a cache miss.
+        $il = $prepare.Body.GetILProcessor()
+        $fallback = One ($prepare.Body.Instructions | Where-Object Offset -eq 137)
+        if ($fallback.OpCode -ne [OpCodes]::Ldarg_3) { throw 'Unexpected clone fallback' }
+        $resume = $il.Create([OpCodes]::Ldarg_3)
+        $next = $fallback.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Callvirt, $clone.Previous.Operand))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldflda, (One ($rootNode.Fields | Where-Object Name -eq sourceClone))))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_2))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Call, $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq TryOriginal)))))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Brfalse_S, $resume))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ret))
+        $il.InsertBefore($next, $resume)
         $update = One ($state.Methods | Where-Object Name -eq UpdateEndOfChain)
+        $source = One ($state.Fields | Where-Object Name -eq Source)
+        $il = $update.Body.GetILProcessor()
+        $missing = One ($update.Body.Instructions | Where-Object { $_.Operand -eq 'Target method cannot be ILHooked' })
+        $hasIL = $missing.Previous.Operand
+        $cachedIL = One ($rootNode.Fields | Where-Object Name -eq sourceCloneIl)
+        $cachedIL.IsAssembly = $true
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldfld, $source))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldfld, (One ($state.Fields | Where-Object Name -eq SourceClone))))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldfld, (One ($state.Fields | Where-Object Name -eq detourList))))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldflda, $cachedIL))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Ldflda, (One ($state.Fields | Where-Object Name -eq SourceCloneIl))))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Call, $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Materialize)))))
+        $il.InsertBefore($missing, $il.Create([OpCodes]::Brtrue_S, $hasIL))
+        $emit = One ($update.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::Generate()' })
+        $emit.OpCode = [OpCodes]::Call
+        $emit.Operand = $rt.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq GenerateApplied)))
         $copy = One ($update.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::.ctor(MonoMod.Utils.DynamicMethodDefinition)' })
         $copy.OpCode = [OpCodes]::Call
         $il = $update.Body.GetILProcessor()
@@ -313,6 +385,36 @@ try {
         $applyCall = One ($apply.Body.Instructions | Where-Object { $_.Operand -like '*ILContext::Invoke(*' })
         $applyCall.OpCode = [OpCodes]::Call
         $applyCall.Operand = $rt.ImportReference((One ($helper.GetType('HookPlan').Methods | Where-Object Name -eq Invoke)))
+        $clock = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Begin)))
+        $record = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Record)))
+        function TimeDetour($method, $callback) {
+            $il = $method.Body.GetILProcessor()
+            $ticks = [VariableDefinition]::new($clock.ReturnType)
+            $method.Body.Variables.Add($ticks)
+            $first = $method.Body.Instructions[0]
+            $il.InsertBefore($first, $il.Create([OpCodes]::Call, $clock))
+            $il.InsertBefore($first, $il.Create([OpCodes]::Stloc, $ticks))
+            # Retain the shared leave target, including staged additions. The
+            # early return for an empty IL chain didn't generate a body.
+            $end = $method.Body.Instructions[-1]
+            if ($end.OpCode -ne [OpCodes]::Ret) { throw 'Unexpected detour return' }
+            $end.OpCode = [OpCodes]::Ldloc
+            $end.Operand = $ticks
+            $il.Emit([OpCodes]::Ldarg_0)
+            $il.Emit([OpCodes]::Ldfld, $source)
+            $il.Emit([OpCodes]::Ldstr, $method.Name)
+            if ($callback) {
+                $field = One ($method.Parameters[0].ParameterType.Resolve().Fields | Where-Object Name -eq $callback)
+                $il.Emit([OpCodes]::Ldarg_1)
+                $il.Emit([OpCodes]::Ldfld, $field)
+            } else { $il.Emit([OpCodes]::Ldnull) }
+            $il.Emit([OpCodes]::Call, $record)
+            $il.Emit([OpCodes]::Ret)
+        }
+        TimeDetour $add Manip
+        TimeDetour (One ($state.Methods | Where-Object Name -eq AddDetour)) PublicTarget
+        TimeDetour $update
+        TimeDetour (One ($state.Methods | Where-Object Name -eq UpdateChain))
         $rt.Write("$client\$detour", [WriterParameters]@{WriteSymbols=$true})
     } finally { $rt.Dispose() }
 
@@ -455,6 +557,11 @@ try {
     $il.InsertBefore($ret, $il.Create([OpCodes]::Ldloc, $result))
     $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook RememberEligibility)))
 
+    $jitMod = One ($manager.Methods | Where-Object Name -eq JITModAsync)
+    $il = $jitMod.Body.GetILProcessor()
+    $first = $jitMod.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Compiling)))
     $jit = One ($manager.NestedTypes | Where-Object Name -like '<JITAssembliesAsync>*')
     $step = One ($jit.Methods | Where-Object Name -eq MoveNext)
     $schedule = One ($step.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::ForEachAsync<System.Reflection.MethodBase>*' })
@@ -505,6 +612,7 @@ try {
             $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
             $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Pause Standby)))
         } else {
+            $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Draw LoadProfile)))
             $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook SkipDraw Standby)))
         }
         $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse, $first))
@@ -541,6 +649,43 @@ try {
     $il.InsertBefore($next, $il.Create([OpCodes]::Ldc_I4, 200))
     $il.InsertBefore($next, $il.Create([OpCodes]::Stfld, $counter))
 
+    # Reserve the actual instance map, not a parallel registry. Never replace a live map.
+    $init = One ($engine.GetType('Terraria.ModLoader.ContentInstance').Methods | Where-Object Name -eq '.cctor')
+    $newMap = One ($init.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Newobj' -and $_.Operand.DeclaringType.Name -eq 'ConcurrentDictionary`2' })
+    $ctor = [MethodReference]::new('.ctor', $engine.TypeSystem.Void, $newMap.Operand.DeclaringType)
+    $ctor.HasThis = $true
+    $ctor.Parameters.Add([ParameterDefinition]::new($engine.TypeSystem.Int32))
+    $ctor.Parameters.Add([ParameterDefinition]::new($engine.TypeSystem.Int32))
+    $il = $init.Body.GetILProcessor()
+    $il.InsertBefore($newMap, $il.Create([OpCodes]::Call, (Hook Concurrency Registrar)))
+    $il.InsertBefore($newMap, $il.Create([OpCodes]::Call, (Hook Capacity Registrar)))
+    $newMap.Operand = $ctor
+    # Avoid hashing each full name twice. Keep the duplicate error and tiered lookup intact.
+    $lookup = $engine.GetType('Terraria.ModLoader.ModTypeLookup`1')
+    $named = One ($lookup.Methods | Where-Object Name -eq RegisterWithName)
+    $contains = One ($named.Body.Instructions | Where-Object { $_.Operand.Name -eq 'ContainsKey' })
+    $insert = $contains.Next.Operand
+    $setter = $insert.Next.Next.Next
+    if ($contains.Next.OpCode.Code -ne 'Brfalse_S' -or $insert.Operand.Name -ne 'dict' -or $setter.Operand.Name -ne 'set_Item') {
+        throw 'Unexpected name registration layout'
+    }
+    $tryAdd = [MethodReference]::new('TryAdd', $engine.TypeSystem.Boolean, $contains.Operand.DeclaringType)
+    foreach ($parameter in $setter.Operand.Parameters) { $tryAdd.Parameters.Add([ParameterDefinition]::new($parameter.ParameterType)) }
+    $tryAdd.HasThis = $true
+    $il = $named.Body.GetILProcessor()
+    $il.InsertBefore($contains, $il.Create([OpCodes]::Ldarg_0))
+    $contains.Operand = $tryAdd
+    $contains.Next.OpCode = [OpCodes]::Brtrue_S
+    $contains.Next.Operand = $setter.Next
+    foreach ($op in @($insert, $insert.Next, $insert.Next.Next, $setter)) { $il.Remove($op) }
+    $legacy = One ($engine.GetType('Terraria.ModLoader.LegacyNameAttribute').Methods | Where-Object Name -eq GetLegacyNamesOfType)
+    $il = $legacy.Body.GetILProcessor()
+    $first = $legacy.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook NoAliases Registrar)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook EmptyAliases Registrar)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
     $mod = $engine.GetType('Terraria.ModLoader.Mod')
     $add = One ($mod.Methods | Where-Object { $_.Name -eq 'AddContent' -and $_.Parameters.Count -eq 1 })
     $il = $add.Body.GetILProcessor()
@@ -593,7 +738,10 @@ try {
         }
     }
     $types = One ($autoload.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
-    $types.Operand = Hook Ordered PackIndex
+    $types.OpCode = [OpCodes]::Nop
+    $types.Operand = $null
+    $register = One ($autoload.Body.Instructions | Where-Object { $_.Operand.Name -eq 'ForEachAndAggregateExceptions' })
+    $register.Operand = Hook ForEachAndAggregateExceptions PackIndex
     $afterFilter = (One ($autoload.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OrderBy' })).Next
     for ($op = $types.Next; $op -ne $afterFilter; $op = $op.Next) {
         $op.OpCode = [OpCodes]::Nop
@@ -648,6 +796,43 @@ try {
         $method = One ($systems.Methods | Where-Object Name -eq $caller)
         $query = One ($method.Body.Instructions | Where-Object { $_.Operand -like '*SystemLoader::TypesWithResizeArraysAttribute*' })
         $query.Operand = Hook ResizeTypes
+    }
+
+    # Only the inner tileMerge row loop is replaceable. Leave the outer
+    # resize, adjacent field writes and original loop (for misses) in place.
+    $tiles = One ($engine.GetType('Terraria.ModLoader.TileLoader').Methods | Where-Object Name -eq ResizeArrays)
+    $merge = One ($tiles.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldsfld' -and $_.Operand.Name -eq 'tileMerge' })
+    $loop = $merge.Previous.Previous.Previous
+    $size = $merge.Next.Next.Next
+    $test = $merge.Previous.Operand.Next.Next
+    if ($loop.OpCode.Code -ne 'Ldc_I4_0' -or $size.Operand.Name -ne 'nextTile' -or
+        $size.Next.Operand.FullName -ne 'System.Void System.Array::Resize<System.Boolean>(!!0[]&,System.Int32)' -or
+        $test.OpCode.Code -ne 'Blt_S' -or $test.Operand -ne $merge) { throw 'Unexpected tileMerge row resize.' }
+    $il = $tiles.Body.GetILProcessor()
+    $il.InsertBefore($loop, $il.Create([OpCodes]::Ldsfld, $merge.Operand))
+    $il.InsertBefore($loop, $il.Create([OpCodes]::Ldsfld, $size.Operand))
+    $il.InsertBefore($loop, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($loop, $il.Create([OpCodes]::Call, (Hook TryResizeMerge ArrayPreparation)))
+    $il.InsertBefore($loop, $il.Create([OpCodes]::Brtrue, $test.Next))
+
+    # Keep SetFactory's input validation, queue and sparse override loops.
+    $factory = $engine.GetType('Terraria.ID.SetFactory')
+    foreach ($kind in 'Bool','Int','Float','Ushort') {
+        $create = One ($factory.Methods | Where-Object { $_.Name -eq "Create${kind}Set" -and $_.Parameters.Count -eq 2 })
+        $ops = $create.Body.Instructions
+        $buffer = One ($ops | Where-Object { $_.Operand.Name -eq "Get${kind}Buffer" })
+        $loop = $buffer.Next.Next
+        $test = One ($ops | Where-Object { $_.OpCode.Code -eq 'Blt_S' -and $_.Operand -eq $loop.Next.Next.Next })
+        if ($buffer.Next.OpCode.Code -ne 'Stloc_0' -or $loop.OpCode.Code -ne 'Ldc_I4_0' -or
+            $test.Previous.Previous.OpCode.Code -ne 'Ldlen') { throw "Unexpected $kind set initialization." }
+        $fill = [GenericInstanceMethod]::new((Hook TryFill ArrayPreparation))
+        $fill.GenericArguments.Add($create.Parameters[0].ParameterType)
+        $il = $create.Body.GetILProcessor()
+        $il.InsertBefore($loop, $il.Create([OpCodes]::Ldloc_0))
+        $il.InsertBefore($loop, $il.Create([OpCodes]::Ldarg_1))
+        $il.InsertBefore($loop, $il.Create([OpCodes]::Ldtoken, $create))
+        $il.InsertBefore($loop, $il.Create([OpCodes]::Call, $fill))
+        $il.InsertBefore($loop, $il.Create([OpCodes]::Brtrue, $test.Next))
     }
 
     # Keep the original mod callback when the override isn't wholly static.
@@ -736,6 +921,18 @@ try {
         $il.InsertBefore($first, $il.Create([OpCodes]::Call, $page))
     }
     $recipe = $engine.GetType('Terraria.Recipe')
+    $recipeLoader = $engine.GetType('Terraria.ModLoader.RecipeLoader')
+    $dispatch = One ($recipeLoader.NestedTypes.Methods | Where-Object Name -eq '<AddRecipes>b__8_0')
+    $add = One ($dispatch.Body.Instructions | Where-Object { $_.Operand.FullName -eq 'System.Void Terraria.ModLoader.ModItem::AddRecipes()' })
+    $add.OpCode = [OpCodes]::Call
+    $add.Operand = Hook AddRecipes RecipePlan
+    TimeCalls $dispatch @('AddRecipes') -AuditOnly -ReceiverArg ([int]$dispatch.HasThis) -Label 'ModItem.AddRecipes'
+    $fix = One ($recipe.Methods | Where-Object Name -eq FixRecipeGroups)
+    $il = $fix.Body.GetILProcessor()
+    $first = $fix.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook FixGroups Ingredients)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
     $material = One ($recipe.Methods | Where-Object Name -eq UpdateWhichItemsAreMaterials)
     $il = $material.Body.GetILProcessor()
     $first = $material.Body.Instructions[0]
@@ -759,6 +956,27 @@ try {
     $il.InsertBefore($groups, $il.Create([OpCodes]::Call, (Hook Resolve Ingredients)))
     $il.InsertBefore($groups, $il.Create([OpCodes]::Stfld, $field.Operand))
     $il.InsertBefore($groups, $il.Create([OpCodes]::Br, $output))
+    # Skip only the ModItem frame on RecipeItems' private stream. Enter the
+    # receive guard outside its IOException handler; global hooks stay intact.
+    $itemIO = $engine.GetType('Terraria.ModLoader.IO.ItemIO')
+    foreach ($direction in 'Send','Receive') {
+        $payload = One ($itemIO.Methods | Where-Object Name -eq "${direction}ModData")
+        $il = $payload.Body.GetILProcessor()
+        $ops = $payload.Body.Instructions
+        $start = One ($ops | Where-Object Offset -eq 0x1b)
+        $globals = One ($ops | Where-Object { $_.Operand.Name -eq "HookNet$direction" })
+        $branch = $start.Previous.Previous
+        if ($branch.OpCode.Code -ne 'Brfalse_S' -or $branch.Operand -ne $start -or $start.Previous.OpCode.Code -ne 'Ret') {
+            throw 'Unexpected item payload guard'
+        }
+        $guard = $il.Create([OpCodes]::Ldarg_0)
+        $branch.Operand = $guard
+        $check = if ($direction -eq 'Send') { Hook SkipWrite RecipeItems } else { Hook SkipRead RecipeItems }
+        $il.InsertBefore($start, $guard)
+        $il.InsertBefore($start, $il.Create([OpCodes]::Ldarg_1))
+        $il.InsertBefore($start, $il.Create([OpCodes]::Call, $check))
+        $il.InsertBefore($start, $il.Create([OpCodes]::Brtrue, $globals))
+    }
     $materials = One ($recipe.Methods | Where-Object Name -eq UpdateMaterialFieldForAllRecipes)
     $sampleFix = One ($engine.GetType('Terraria.ID.ContentSamples').Methods | Where-Object Name -eq FixItemsAfterRecipesAreAdded)
     foreach ($method in $materials, $sampleFix) {
@@ -808,6 +1026,9 @@ try {
     $prepare = One ($content.NestedTypes.Methods | Where-Object Name -eq '<Load>b__45_0')
     $prepared = One ($prepare.Body.Instructions | Where-Object { $_.Operand.Name -eq 'PrepareAssets' })
     $il = $prepare.Body.GetILProcessor()
+    $first = $prepare.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_1))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Registering)))
     $il.InsertAfter($prepared, $il.Create([OpCodes]::Ldarg_1))
     $il.InsertAfter($prepared.Next, $il.Create([OpCodes]::Call, (Hook Predict StartupCache)))
     $il = $load.Body.GetILProcessor()
@@ -831,6 +1052,7 @@ try {
     $samples = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*ContentSamples::Initialize()' })
     $il.InsertBefore($samples, $il.Create([OpCodes]::Call, (Hook ReserveSamples Loading)))
     $wait = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*TaskAwaiter::GetResult()*' })
+    $il.InsertBefore($wait.Previous, $il.Create([OpCodes]::Call, (Hook RegistrationDone)))
     Mark $load $wait.Previous 'Content registration complete; waiting for JIT'
     Mark $load $wait.Next 'JIT wait complete'
     $program = $engine.GetType('Terraria.Program')
@@ -921,6 +1143,63 @@ try {
         if ($files.Next.Operand.Name -ne 'ReadModFiles') { throw 'Unexpected discovery consumer' }
         $files.Operand = Hook Discover Loading
     }
+    # Scope the exact local manifest to Load. Keep FindMods' normal version
+    # selection and SelectAndSortMods' trust, hash and dependency checks.
+    $selectFiles = One ($run.Body.Instructions | Where-Object { $_.Operand.Name -eq 'FindMods' })
+    $il = $run.Body.GetILProcessor()
+    $il.InsertBefore($selectFiles, $il.Create([OpCodes]::Call, (Hook BeginSelection Startup)))
+    $il = $find.Body.GetILProcessor()
+    $normal = One ($find.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stloc_0' })
+    $normal = $normal.Next
+    $paths = [VariableDefinition]::new([ArrayType]::new($engine.TypeSystem.String))
+    $find.Body.Variables.Add($paths)
+    $readLocal = One ($find.Body.Instructions | Where-Object { $_.Operand.Name -eq 'ReadModFiles' -and $_.Previous.Previous.OpCode.Code -eq 'Ldc_I4_0' })
+    $publish = One ($find.Body.Instructions | Where-Object { $_.Operand.Name -eq 'set_AllFoundMods' })
+    $empty = $normal.Previous.Previous
+    $enabled = One ($loader.Methods | Where-Object Name -eq get_EnabledMods)
+    $activePack = One ($organizer.Fields | Where-Object Name -eq ModPackActive)
+    $cliPack = One ($organizer.Fields | Where-Object Name -eq commandLineModPack)
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Call, $enabled))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldsfld, $activePack))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldsfld, $cliPack))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Call, (Hook SelectedPaths Startup)))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Stloc, $paths))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldloc, $paths))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Brfalse, $normal))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldloc_0))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldc_I4_0))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldloc, $paths))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Call, $readLocal.Operand))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Callvirt, $readLocal.Next.Operand))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldloc_0))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Callvirt, $publish.Previous.Previous.Operand))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldlen))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldloc, $paths))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Ldlen))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Bne_Un, $empty))
+    $il.InsertBefore($normal, $il.Create([OpCodes]::Br, $publish.Previous.Previous.Previous))
+    # A complete fixed pack has no Workshop dependencies. Leave Steam checks
+    # and the notification history intact for ordinary launches and browsing.
+    $notices = $chain.Operand.Resolve()
+    $il = $notices.Body.GetILProcessor()
+    $start = One ($notices.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldsfld' -and $_.Operand.Name -eq 'SeenNewUpdatedModsInfo' })
+    $done = One ($notices.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldsfld' -and $_.Operand.Name -eq 'DownloadedDependenciesOnStartup' })
+    if ($done.Next.OpCode.Code -notin 'Brtrue','Brtrue_S') { throw 'Changed Workshop notification sequence' }
+    $next = $start.Next
+    $originalFlag = $il.Create([OpCodes]::Ldsfld, $start.Operand)
+    $start.OpCode = [OpCodes]::Call
+    $start.Operand = $enabled
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldsfld, $activePack))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldsfld, $cliPack))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Call, (Hook CheckLocalPack Startup)))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Brtrue, $done.Next.Operand))
+    $il.InsertBefore($next, $originalFlag)
+    $saveWorkshop = One ($organizer.Methods | Where-Object Name -eq SaveLastLaunchedMods)
+    $il = $saveWorkshop.Body.GetILProcessor()
+    $first = $saveWorkshop.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook LocalStartup Startup)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
     # Redirect only mod settings and enabled.json. Keep world/player paths unchanged.
     foreach ($method in ($organizer.Methods | Where-Object Name -in 'LoadEnabledMods','SaveEnabledMods')) {
         $filename = One ($method.Body.Instructions | Where-Object { $_.Operand -eq 'enabled.json' })
@@ -989,11 +1268,17 @@ try {
     $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
     $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
 
+    TimeCalls $standard @('Invoke') -AuditOnly -ReceiverArg 1 -Label 'Constructor.Reflection'
     foreach ($phase in ($content.NestedTypes.Methods | Where-Object Name -like '<Load>b__45_*')) {
-        TimeCalls $phase @('AutoloadConfig','PrepareAssets','Autoload','Load','OnModLoad','SetupContent','PostSetupContent','TransferAllAssets')
+        TimeCalls $phase @('AutoloadConfig','PrepareAssets','Autoload','Load','OnModLoad','SetupContent','PostSetupContent','TransferAllAssets') -ReceiverArg ([int]$phase.HasThis)
     }
-    TimeCalls (One ($mod.Methods | Where-Object { $_.Name -eq 'AddContent' -and $_.Parameters.Count -eq 1 })) @('Load')
-    TimeCalls (One ($engine.GetType('Terraria.ModLoader.ModType').Methods | Where-Object Name -like '*ILoadable.Load')) @('Load','Register') -Instance
+    TimeCalls $autoload @('Autoload','Ordered','ForEachAndAggregateExceptions','AutoloadGores','AutoloadClouds','AutoloadMusic','AutoloadBackgrounds')
+    TimeCalls (One ($mod.Methods | Where-Object { $_.Name -eq 'AddContent' -and $_.Parameters.Count -eq 1 })) @('IsLoadingEnabled','Load','Add','Register') -ReceiverArg 1
+    $loadType = One ($engine.GetType('Terraria.ModLoader.ModType').Methods | Where-Object Name -like '*ILoadable.Load')
+    TimeCalls $loadType @('Load','Register') -Instance
+    TimeCalls $loadType @('ValidateType','InitTemplateInstance') -AuditOnly -ReceiverArg 0
+    $setupEach = One ($mod.NestedTypes.Methods | Where-Object Name -like '<SetupContent>b__*')
+    TimeCalls $setupEach @('SetupContent') -AuditOnly -ReceiverArg ([int]$setupEach.HasThis)
     foreach ($name in 'OnModLoad','PostSetupContent','AddRecipes','PostAddRecipes','PostSetupRecipes','AddRecipeGroups') {
         TimeCalls (One ($systems.Methods | Where-Object Name -eq $name)) @($name) -Instance
     }
@@ -1023,11 +1308,13 @@ try {
     $legacy.Operand = Hook Legacy PackPrograms
     $legacy.Next.OpCode = [OpCodes]::Nop
     $legacy.Next.Operand = $null
-    foreach ($type in 'ModItem','ModProjectile','ModNPC') {
+    TimeCalls $lookup @('RegisterWithName','Legacy')
+    foreach ($type in 'ModItem','ModProjectile','ModNPC','ModBuff','ModTile','ModWall') {
         $setup = One ($engine.GetType("Terraria.ModLoader.$type").Methods | Where-Object Name -eq SetupContent)
         $static = One ($setup.Body.Instructions | Where-Object { $_.Operand.Name -eq 'SetStaticDefaults' })
         $static.OpCode = [OpCodes]::Call
         $static.Operand = Hook StaticDefaults PackPrograms
+        TimeCalls $setup @('StaticDefaults') -AuditOnly -ReceiverArg 0 -Label 'ModType.SetStaticDefaults'
     }
     $checkItem = One ($engine.GetType('Terraria.Player').Methods | Where-Object Name -eq ItemCheck)
     $il = $checkItem.Body.GetILProcessor()
@@ -1038,6 +1325,110 @@ try {
     $enterBiome = One ($biomes.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OnEnter' })
     $enterBiome.OpCode = [OpCodes]::Call
     $enterBiome.Operand = Hook Biome ResourcePlan
+    # Finalize after every engine edit and before Crossgen2. These are the
+    # expensive originals from the Fargo pack, not replacements for their hooks.
+    # A private nested type keeps the copies out of mods' method enumeration.
+    function HookBody($method, $name) {
+        $owner = $method.DeclaringType
+        if (!$method.HasBody -or $method.HasGenericParameters -or $owner.HasGenericParameters -or $owner.IsValueType) { throw "Unsupported trampoline: $method" }
+        $type = $owner.NestedTypes | Where-Object Name -eq '<Flashpoint>'
+        if (!$type) {
+            $type = [TypeDefinition]::new('', '<Flashpoint>', [Mono.Cecil.TypeAttributes]'NestedPrivate, Abstract, Sealed, BeforeFieldInit', $engine.TypeSystem.Object)
+            $owner.NestedTypes.Add($type)
+        }
+        $copy = [MethodDefinition]::new($name, [Mono.Cecil.MethodAttributes]'Private, Static, HideBySig', $method.ReturnType)
+        $copy.NoInlining = $true
+        $type.Methods.Add($copy)
+        if ($method.HasThis) { $copy.Parameters.Add([ParameterDefinition]::new($owner)) }
+        foreach ($p in $method.Parameters) { $copy.Parameters.Add([ParameterDefinition]::new($p.Name, [Mono.Cecil.ParameterAttributes]::None, $p.ParameterType)) }
+        $copy
+    }
+    $originals = [ordered]@{
+        NPC = 'VanillaAI_Inner','VanillaHitEffect','Collision_WaterCollision'
+        Projectile = 'VanillaAI','AI_001','AI_026','AI_067_FreakingPirates','Damage','Update'
+        Main = 'DrawNPCDirect_Inner','DrawNPCDirect','DrawMenu','DrawBackground','DrawInventory','DrawMap','OldDrawBackground','GUIChatDrawInner','DoDraw','AnimateTiles','MouseText_DrawItemTooltip_GetLinesInfo','UpdateAudio_DecideOnNewMusic'
+        Player = 'Update','UpdateBuffs','ItemCheck_Shoot','PlayerFrame','TileInteractionsUse','ApplyEquipFunctional','ItemCheck_EmitUseVisuals','DashMovement','HorizontalMovement','UpdateBiomes'
+        WorldGen = 'KillTile_GetItemDrops','MakeDungeon','PlaceTile','UpdateWorld_OvergroundTile','UpdateWorld_GrassGrowth'
+        'DataStructures.PlayerDrawLayers' = 'DrawPlayer_09_Wings','DrawPlayer_21_Head'
+        'GameContent.Drawing.TileDrawing' = 'GetTileDrawData','DrawSingleTile','DrawBasicTile'
+        'GameContent.Liquid.LiquidRenderer' = 'InternalPrepareDraw'
+        MessageBuffer = 'GetData'; Dust = 'UpdateDust'; IngameOptions = 'Draw'; Wiring = 'HitWireSingle'
+        NetMessage = 'SendData'; Gore = 'Update'; Liquid = 'Update'; Recipe = 'PlayerMeetsTileRequirements'
+    }
+    foreach ($owner in $originals.Keys) {
+        foreach ($name in $originals[$owner]) {
+            $method = One ($engine.GetType("Terraria.$owner").Methods | Where-Object Name -eq $name)
+            # The receiver occupies the same slot. Serialize the exact original
+            # body twice; sharing only until Write also avoids a quadratic clone.
+            $copy = HookBody $method $name
+            $copy.Body = $method.Body
+        }
+    }
+
+    # Isolated, branch-repaired variants for Calamity 7614607c. Build only
+    # engine IL; Forge/runtime bind the mod identity, delegate and chain.
+    Add-Type -Path "$steam\Libraries\monomod.ilhelpers\1.1.0\lib\net8.0\MonoMod.ILHelpers.dll", "$steam\Libraries\monomod.backports\1.1.2\lib\net8.0\MonoMod.Backports.dll", "$steam\$monoMod"
+    function Variant($owner, $name, $offset, $code, $operand, $edit) {
+        $method = One ($engine.GetType("Terraria.$owner").Methods | Where-Object { $_.Name -eq $name -and ($name -ne 'AddBuriedChest' -or $_.Parameters.Count -eq 7) })
+        $copy = HookBody $method "Calamity_$name"
+        $copy.Body = [MonoMod.Utils.Extensions]::Clone($method.Body, $copy)
+        # Cecil indexes explicit parameters without 'this'. The static copy
+        # has the receiver at slot zero, including for ldarg.s and starg.s.
+        if ($method.HasThis) {
+            for ($i = 0; $i -lt $method.Body.Instructions.Count; $i++) {
+                $arg = $method.Body.Instructions[$i].Operand
+                if ($arg -is [ParameterDefinition]) { $copy.Body.Instructions[$i].Operand = $copy.Parameters[$arg.Index + 1] }
+            }
+        }
+        $anchor = One ($copy.Body.Instructions | Where-Object Offset -eq $offset)
+        $actual = if ($anchor.Operand -is [MemberReference]) { $anchor.Operand.Name } elseif ($anchor.Operand -is [VariableDefinition]) { $anchor.Operand.Index } else { $anchor.Operand }
+        if ($anchor.OpCode.Code -ne $code -or $actual -ne $operand) { throw "Unexpected $name edit at $offset" }
+        $il = $copy.Body.GetILProcessor()
+        & $edit
+    }
+    Variant NPC ScaleStats_ApplyExpertTweaks 163 Ldc_I4 1000 { $anchor.Operand = -1 }
+    Variant WorldGen hardUpdateWorld 425 Ldc_I4 300 { $anchor.Operand = 150 }
+    Variant WorldGen AttemptFossilShattering 8 Ldc_I4 404 { $anchor.Operand = 40000 }
+    Variant GameContent.Events.Sandstorm HasSufficientWind 10 Ldc_R4 ([single]0.6) { $anchor.Operand = [single]0.2 }
+    Variant WorldGen Chlorophyte 0 Ldc_I4_S 40 {
+        $other = $anchor.Next.Next
+        if ($other.OpCode -ne [OpCodes]::Ldc_I4 -or $other.Operand -ne 130) { throw 'Changed chlorophyte checks' }
+        $anchor.Operand = [sbyte]60
+        $other.Operand = 200
+    }
+    $disable = {
+        $next = $anchor.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldc_I4_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::And))
+        [MonoMod.Utils.Extensions]::FixShortLongOps($copy)
+    }
+    Variant Player WingMovement 1934 Ldfld empressBrooch $disable
+    Variant Player StatusFromNPC 0 Call get_expertMode $disable
+    Variant Projectile StatusPlayer 141 Ldc_I4 961 $disable
+    Variant WorldGen AddBuriedChest 4329 Ldloc_S 9 $disable
+    Variant Player TileInteractionsUse 6218 Ldsfld downedPlantBoss {
+        $next = $anchor.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Pop))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldc_I4_1))
+        [MonoMod.Utils.Extensions]::FixShortLongOps($copy)
+    }
+    Variant GameContent.UI.States.UIWorldCreation AddWorldSizeOptions 63 Ldstr UI.WorldDescriptionSizeSmall {
+        $next = $anchor.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Pop))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldstr, 'Mods.CalamityMod.UI.SmallWorldWarning'))
+        [MonoMod.Utils.Extensions]::FixShortLongOps($copy)
+    }
+    Variant Projectile AI_015_Flails 583 Ldc_R4 ([single]23) {
+        if ($anchor.Next.OpCode -ne [OpCodes]::Stloc_S -or $anchor.Next.Operand.Index -ne 6) { throw 'Changed flail speed assignment' }
+        $next = $anchor.Next.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldc_R4, [single]21))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Stloc, $copy.Body.Variables[9]))
+        [MonoMod.Utils.Extensions]::FixShortLongOps($copy)
+    }
+    $expected = @($engine.GetTypes() | Where-Object Name -eq '<Flashpoint>' | ForEach-Object {
+        $prefix = $_.DeclaringType.FullName + '::'
+        foreach ($method in $_.Methods) { $prefix + $method.Name }
+    })
     $engine.Write("$client\tModLoader.dll", [WriterParameters]@{WriteSymbols=$true})
 } finally {
     $helper.Dispose()
@@ -1054,6 +1445,7 @@ $deps | ConvertTo-Json -Depth 30 | Set-Content "$client\tModLoader.deps.json" -E
 
 if ($Crossgen2) {
     # Compile the already patched engine. Never include reloadable mod assemblies.
+    if ($Crossgen2 -eq 'auto') { $Crossgen2 = & "$PSScriptRoot\GetCrossgen2.ps1" }
     $tool = (Resolve-Path -LiteralPath $Crossgen2).Path
     $assemblies = @{}
     foreach ($dir in $runtime, "$client\Libraries", $client) {
@@ -1062,6 +1454,8 @@ if ($Crossgen2) {
             if (!$assemblies.ContainsKey($file.Name)) { $assemblies[$file.Name] = $file.FullName }
         }
     }
+    $scratchMap = [IO.Directory]::CreateTempSubdirectory('Flashpoint-map-').FullName
+    try {
     foreach ($name in 'FastLoad.dll','tModLoader.dll','FNA.dll','ReLogic.dll','MonoMod.Utils.dll') {
         $inputPath = $assemblies[$name]
         if (!$inputPath.StartsWith("$client\", [StringComparison]::OrdinalIgnoreCase)) { throw 'Native image path is outside the separate client' }
@@ -1069,17 +1463,27 @@ if ($Crossgen2) {
         $references = foreach ($key in $assemblies.Keys) { if ($key -ne $name) { '-r:"' + $assemblies[$key] + '"' } }
         $response = Join-Path $client 'crossgen.rsp'
         $references | Set-Content $response -Encoding utf8NoBOM
-        try { & $tool $inputPath "@$response" --targetos windows --targetarch x64 -O -o $image }
+        $coverage = if ($name -eq 'tModLoader.dll') { @('--perfmap','--perfmap-path',$scratchMap) } else { @() }
+        try { & $tool $inputPath "@$response" --targetos windows --targetarch x64 -O -o $image @coverage }
         finally { Remove-Item -LiteralPath $response }
         if ($LASTEXITCODE) { throw "Crossgen2 failed: $name" }
         Move-Item $image $inputPath -Force
     }
+    $map = One (Get-ChildItem $scratchMap -Filter *.map)
+    $compiled = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($line in [IO.File]::ReadLines($map.FullName)) {
+        if ($line -match ' ([^ ]+)[+/]<Flashpoint>::([^\(]+)\(') { [void]$compiled.Add($Matches[1] + '::' + $Matches[2]) }
+    }
+    $misses = @($expected | Where-Object { !$compiled.Contains($_) })
+    "Native hook coverage: $($expected.Count - $misses.Count)/$($expected.Count) emitted by Crossgen2"
+    if ($misses) { "JIT fallback: $($misses -join ', ')" }
+    } finally { Remove-Item $scratchMap -Recurse -Force }
 }
 
 $scratch = [IO.Directory]::CreateTempSubdirectory('FastLoad-').FullName
 $check = Join-Path $scratch Check.dll
 try {
-    Compile Check exe $check ($refs + "$client\FastLoad.dll")
+    Compile Check exe $check ($refs + "$client\FastLoad.dll" + "$steam\Libraries\TerrariaHooks\0.0.0.0\TerrariaHooks.dll" + "$runtime\System.ComponentModel.dll")
     $fixture = @()
     if ($TestMod) {
         # TmodFile.Open can upgrade legacy files. Only open a disposable copy.

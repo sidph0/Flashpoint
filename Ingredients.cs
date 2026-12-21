@@ -10,18 +10,22 @@ using Terraria.ModLoader;
 // membership. Only derived data is shared; recipe instances remain independent.
 public static class Ingredients
 {
-    private readonly record struct Ingredient(int Type, int Stack, int GroupOrType);
-    private static Ingredient[][] rows;
+    private static int[] offsets;
+    private static byte[] bindings;
+    private static readonly System.Reflection.MethodInfo GroupId = typeof(RecipeGroup).GetMethod(nameof(RecipeGroup.GetGroupFakeItemId));
+    private static readonly System.Reflection.MethodInfo Disabled = typeof(Recipe).GetMethod("get_Disabled");
     private static readonly bool Audit = Environment.GetCommandLineArgs().Contains("-auditload");
 
-    private static int[] Inputs()
+    private static byte[] InputKey(out int length, out int ingredients)
     {
         var values = new List<int>(Recipe.numRecipes * 12);
         values.Add(Recipe.numRecipes);
+        ingredients = 0;
         for (int i = 0; i < Recipe.numRecipes; ++i) {
             var recipe = Main.recipe[i];
             values.Add(recipe.Disabled ? 1 : 0);
             values.Add(recipe.requiredItem.Count);
+            ingredients += recipe.requiredItem.Count;
             foreach (var item in recipe.requiredItem) { values.Add(item.type); values.Add(item.stack); }
             values.Add(recipe.acceptedGroups.Count);
             values.AddRange(recipe.acceptedGroups);
@@ -32,54 +36,86 @@ public static class Ingredients
             values.Add(group.ValidItems.Count);
             values.AddRange(group.ValidItems);
         }
-        return values.ToArray();
+        length = values.Count * sizeof(int);
+        return System.Security.Cryptography.SHA256.HashData(MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(values)));
+    }
+
+    // The stock Intersect/Select builds a set of ingredients for each group.
+    // Probe the already-indexed group instead, without changing survivor order.
+    private static bool StandardGroups()
+    {
+        if (RecipeGroup.recipeGroups.Comparer != EqualityComparer<int>.Default) return false;
+        foreach (var group in RecipeGroup.recipeGroups.Values)
+            if (group.ValidItems.Comparer != EqualityComparer<int>.Default) return false;
+        return true;
+    }
+
+    public static bool FixGroups()
+    {
+        if (GlobalPlan.Control || !FixedPack.Active() || !StandardGroups()) return false;
+        for (int i = 0; i < Recipe.numRecipes; i++) Prune(Main.recipe[i]);
+        return true;
+    }
+
+    public static void Prune(Recipe recipe)
+    {
+        var groups = recipe.acceptedGroups;
+        for (int i = groups.Count - 1; i >= 0; i--) {
+            var valid = RecipeGroup.recipeGroups[groups[i]].ValidItems;
+            bool found = false;
+            foreach (var item in recipe.requiredItem) {
+                if (valid.Contains(item.type)) { found = true; break; }
+            }
+            if (!found) groups.RemoveAt(i);
+        }
+    }
+
+    public static int BindGroup(Recipe recipe, int type)
+    {
+        // The last match wins. This pass is used only with the pinned, pure
+        // GetGroupFakeItemId and ordinary integer equality.
+        for (int i = recipe.acceptedGroups.Count - 1; i >= 0; --i) {
+            var group = RecipeGroup.recipeGroups[recipe.acceptedGroups[i]];
+            if (group.ValidItems.Contains(type)) return group.GetGroupFakeItemId();
+        }
+        return type;
     }
 
     public static bool Prepare()
     {
-        if (GlobalPlan.Control || !FixedPack.Active() || StartupCache.Current == null) return false;
-        var inputs = Inputs();
-        rows = new Ingredient[Recipe.numRecipes][];
-        var shared = new Dictionary<Ingredient, Ingredient[]>();
-        var key = System.Security.Cryptography.SHA256.HashData(MemoryMarshal.AsBytes(inputs.AsSpan()));
+        offsets = null;
+        bindings = null;
+        if (GlobalPlan.Control || !FixedPack.Active() || StartupCache.Current == null || PackPrograms.Hooked(GroupId) ||
+            PackPrograms.Hooked(Disabled) || !StandardGroups()) return false;
+        var key = InputKey(out int length, out int count);
         var cache = StartupCache.Current;
-        var bytes = cache.Read("ingredients", inputs.Length * sizeof(int), key);
-        int n = 0;
-        for (int i = 0; i < rows.Length; i++) n += Main.recipe[i].requiredItem.Count;
-        bool reuse = bytes != null && bytes.Length == n * sizeof(int);
-        var results = reuse ? MemoryMarshal.Cast<byte, int>(bytes).ToArray() : new int[n];
+        var bytes = cache.Read("ingredients", length, key);
+        bool reuse = bytes?.Length == count * sizeof(int);
+        if (!reuse) bytes = GC.AllocateUninitializedArray<byte>(count * sizeof(int));
+        var results = MemoryMarshal.Cast<byte, int>(bytes);
+        var starts = new int[Recipe.numRecipes];
         int pos = 0;
-        for (int i = 0; i < rows.Length; ++i) {
+        for (int i = 0; i < starts.Length; ++i) {
             var recipe = Main.recipe[i];
-            var row = new Ingredient[recipe.requiredItem.Count];
-            for (int j = 0; j < row.Length; ++j) {
-                Item item = recipe.requiredItem[j];
-                if (!reuse || Audit) {
-                    int value = item.type;
-                    foreach (int group in recipe.acceptedGroups) {
-                        var g = RecipeGroup.recipeGroups[group];
-                        if (g.ValidItems.Contains(item.type)) value = g.GetGroupFakeItemId();
-                    }
-                    if (reuse && value != results[pos]) throw new InvalidOperationException("Ingredient program differs");
-                    results[pos] = value;
-                }
-                row[j] = new(item.type, item.stack, results[pos++]);
+            starts[i] = pos;
+            if (reuse && !Audit) { pos += recipe.requiredItem.Count; continue; }
+            foreach (var item in recipe.requiredItem) {
+                int value = BindGroup(recipe, item.type);
+                if (reuse && value != results[pos]) throw new InvalidOperationException("Ingredient program differs");
+                results[pos++] = value;
             }
-            if (row.Length == 1) {
-                if (shared.TryGetValue(row[0], out var existing)) row = existing;
-                else shared.Add(row[0], row);
-            }
-            rows[i] = row;
         }
-        if (!reuse) cache.Save("ingredients", MemoryMarshal.AsBytes(results.AsSpan()), key);
-        FastLoad.Mark($"Recipe ingredients: {rows.Length} rows, {shared.Count} shared singletons, restored: {reuse}");
+        if (!reuse) cache.Save("ingredients", bytes, key);
+        bindings = bytes;
+        offsets = starts;
+        FastLoad.Mark($"Recipe ingredients: {starts.Length} rows, {count} bindings, restored: {reuse}");
         return true;
     }
 
     public static bool ApplyMaterials()
     {
-        if (GlobalPlan.Control || !FixedPack.Active() || StartupCache.Current == null) return false;
-        var key = System.Security.Cryptography.SHA256.HashData(MemoryMarshal.AsBytes(Inputs().AsSpan()));
+        if (GlobalPlan.Control || !FixedPack.Active() || StartupCache.Current == null || PackPrograms.Hooked(Disabled)) return false;
+        var key = InputKey(out _, out _);
         var output = ItemID.Sets.IsAMaterial;
         var cache = StartupCache.Current;
         var mask = cache.Read("materials", output.Length, key);
@@ -106,7 +142,12 @@ public static class Ingredients
 
     // Reuse the original engine builder for the output arrays. The group's
     // last matching entry wins, just as in Terraria's nested group loop.
-    public static bool Ready(int recipe) => rows != null && recipe < rows.Length;
-    public static int Resolve(int recipe, int ingredient) => rows[recipe][ingredient].GroupOrType;
-    public static void Clear() => rows = null;
+    public static bool Ready(int recipe) => offsets != null && recipe < offsets.Length;
+    public static int Resolve(int recipe, int ingredient) => MemoryMarshal.Cast<byte, int>(bindings)[offsets[recipe] + ingredient];
+    public static void Clear()
+    {
+        offsets = null;
+        bindings = null;
+        RecipePlan.Clear();
+    }
 }

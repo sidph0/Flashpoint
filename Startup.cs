@@ -120,21 +120,67 @@ public static class Startup
         });
     }
 
+    [ThreadStatic] private static bool selecting;
+    public static void BeginSelection() => selecting = !FixedPack.Collectible();
+
+    // Only the initial selection may use the compiled file list. Browsing,
+    // network requests and command-line modpack overrides keep normal discovery.
+    public static string[] SelectedPaths(HashSet<string> enabled, string pack, string commandLinePack)
+    {
+        if (!selecting) return null;
+        selecting = false;
+        var paths = LocalPaths(enabled, pack, commandLinePack);
+        if (paths != null) FastLoad.Mark($"Compiled discovery: {paths.Length} local archives; retaining live version, dependency, trust and hash checks");
+        return paths;
+    }
+
+    private static bool localStartup;
+    public static bool LocalStartup() => localStartup;
+    public static bool CheckLocalPack(HashSet<string> enabled, string pack, string commandLinePack)
+    {
+        // Workshop notices are about the user's subscriptions, not these local
+        // archives. Preserve their last-seen file until the next normal launch.
+        localStartup = checking && LocalPaths(enabled, pack, commandLinePack) != null;
+        return localStartup;
+    }
+
+    private static string[] LocalPaths(HashSet<string> enabled, string pack, string commandLinePack)
+    {
+        if (discovery?.IsCompletedSuccessfully != true || !FixedPack.Covers(enabled) ||
+            !string.IsNullOrEmpty(pack) || !string.IsNullOrEmpty(commandLinePack)) return null;
+        var paths = new string[enabled.Count];
+        int i = 0;
+        foreach (string name in enabled) {
+            string path = Path.Combine(ModLoader.ModPath, name + ".tmod");
+            if (!Headers.TryGetValue(path, out var entry) || entry.File.Name != name || !FixedPack.Selected(entry.File)) return null;
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length != entry.Length || info.LastWriteTimeUtc != entry.Stamp) return null;
+            paths[i++] = path;
+        }
+        return paths;
+    }
+
     public static void ReadHeader(string path)
+    {
+        using var input = File.OpenRead(path);
+        var file = ReadCurrent(input);
+        if (file != null) Headers[path] = (input.Length, File.GetLastWriteTimeUtc(path), file);
+    }
+
+    internal static TmodFile ReadCurrent(FileStream input)
     {
         // Pin the file while checking its format. Older archive versions can be
         // upgraded by Open(), which must never run on a background worker.
-        using var input = File.OpenRead(path);
-        using var reader = new BinaryReader(input);
-        if (reader.ReadUInt32() != 0x444F4D54 || !Version.TryParse(reader.ReadString(), out var version) || version < new Version(0, 11)) return;
-        var file = (TmodFile)CreateFile.Invoke(path, null, null);
-        using (file.Open())
-            Headers[path] = (input.Length, File.GetLastWriteTimeUtc(path), file);
+        using var reader = new BinaryReader(input, System.Text.Encoding.UTF8, leaveOpen: true);
+        if (reader.ReadUInt32() != 0x444F4D54 || !Version.TryParse(reader.ReadString(), out var version) || version < new Version(0, 11)) return null;
+        var file = (TmodFile)CreateFile.Invoke(input.Name, null, null);
+        using (file.Open()) return file;
     }
 
     public static TmodFile Archive(string path)
     {
-        if (Headers.TryRemove(path, out var cached)) {
+        if (Headers.TryGetValue(path, out var cached)) {
+            if (discovery == null) Headers.TryRemove(path, out _);
             var info = new FileInfo(path);
             if (info.Length == cached.Length && info.LastWriteTimeUtc == cached.Stamp) {
                 Interlocked.Increment(ref reused);

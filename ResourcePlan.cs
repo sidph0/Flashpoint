@@ -130,14 +130,15 @@ public static class ResourcePlan
         foreach (var batch in demand.Values) {
             var item = batch.Mod.GetContent<ModItem>().FirstOrDefault(i => demand.ContainsKey(i.GetType()));
             if (item == null) continue;
+            long start = Stopwatch.GetTimestamp();
             Queue(item);
             while (pending.Count > 0) {
                 int count = pending.Count;
-                Drain();
+                Drain(verify: true);
                 if (count - pending.Count is < 1 or > 2) throw new InvalidDataException("Unexpected first-use texture batch");
             }
             if (queued.Count == 0) throw new InvalidDataException("No first-use textures queued");
-            FastLoad.Mark($"Verified first-use queue: {queued.Count} textures");
+            FastLoad.Mark($"Verified first-use queue: {queued.Count} textures in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
             return;
         }
     }
@@ -183,13 +184,13 @@ public static class ResourcePlan
         if (pending.Count != 0) Drain();
     }
 
-    private static void Drain()
+    private static void Drain(bool verify = false)
     {
         long started = Stopwatch.GetTimestamp();
         for (int i = 0; i < 2 && pending.TryDequeue(out var work); i++) {
             if (Presentation.IsRootAsset(work.Mod, work.Path)) {
                 work.Mod.Assets.Request<Texture2D>(work.Path, AssetRequestMode.AsyncLoad);
-                if (PackPrograms.Audit && work.Mod.Assets.Request<Texture2D>(work.Path, AssetRequestMode.ImmediateLoad).Value.Width <= 0)
+                if (verify && work.Mod.Assets.Request<Texture2D>(work.Path, AssetRequestMode.ImmediateLoad).Value.Width <= 0)
                     throw new InvalidDataException("Invalid first-use texture");
             }
             if (Stopwatch.GetElapsedTime(started).TotalMilliseconds >= 0.5) break;

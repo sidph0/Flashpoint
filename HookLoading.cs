@@ -25,6 +25,36 @@ public static class OperandCache
         return positions.GetValueOrDefault(target, -1);
     }
 
+    public static void NormalizeBranches(MethodDefinition method)
+    {
+        ArgumentNullException.ThrowIfNull(method);
+        if (!method.HasBody) return;
+        var ops = method.Body.Instructions;
+        int offset = 0;
+        foreach (var op in ops) {
+            if (op.Operand is Instruction) op.OpCode = LongForm(op.OpCode);
+            op.Offset = offset;
+            offset += op.GetSize();
+        }
+        // This MonoMod release retains the long-layout offsets. Further passes
+        // see the same distances for every branch that was not already short.
+        foreach (var op in ops) {
+            if (op.Operand is not Instruction target) continue;
+            int delta = target.Offset - (op.Offset + op.GetSize());
+            if (delta is >= sbyte.MinValue and <= sbyte.MaxValue) op.OpCode = ShortBranch(op.OpCode);
+        }
+    }
+
+    // FixShortLongOps calls this only for instruction targets, never locals.
+    public static OpCode ShortBranch(OpCode opcode) => opcode.Code switch {
+        Code.Br => OpCodes.Br_S, Code.Brfalse => OpCodes.Brfalse_S, Code.Brtrue => OpCodes.Brtrue_S,
+        Code.Beq => OpCodes.Beq_S, Code.Bge => OpCodes.Bge_S, Code.Bgt => OpCodes.Bgt_S,
+        Code.Ble => OpCodes.Ble_S, Code.Blt => OpCodes.Blt_S, Code.Bne_Un => OpCodes.Bne_Un_S,
+        Code.Bge_Un => OpCodes.Bge_Un_S, Code.Bgt_Un => OpCodes.Bgt_Un_S,
+        Code.Ble_Un => OpCodes.Ble_Un_S, Code.Blt_Un => OpCodes.Blt_Un_S, Code.Leave => OpCodes.Leave_S,
+        _ => opcode
+    };
+
     public static OpCode LongForm(OpCode opcode) => opcode.Code switch {
         Code.Br_S => OpCodes.Br, Code.Brfalse_S => OpCodes.Brfalse, Code.Brtrue_S => OpCodes.Brtrue,
         Code.Beq_S => OpCodes.Beq, Code.Bge_S => OpCodes.Bge, Code.Bgt_S => OpCodes.Bgt,
@@ -79,6 +109,7 @@ public static class HookLoading
 
     public static void Install()
     {
+        if (DiscoveryIndex.Install() is { } discovery) Scans.Add(discovery);
         if (!ModLoader.TryGetMod("Daybreak", out var daybreak) || daybreak.Code.ManifestModule.ModuleVersionId != DaybreakBuild)
             return;
         const string prefix = "Daybreak.Common.Features.Hooks.";

@@ -9,17 +9,7 @@ $client = Join-Path $PSScriptRoot Client
 $folder = (Resolve-Path -LiteralPath $Mods).Path
 $extra = @()
 if ($Fixed) {
-    if (!$Crossgen2) {
-        $Crossgen2 = Join-Path $client 'Compiler\tools\crossgen2.exe'
-        if (!(Test-Path $Crossgen2)) {
-            $zip = Join-Path $client 'crossgen2.zip'
-            try {
-                Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.netcore.app.crossgen2.win-x64/8.0.0/microsoft.netcore.app.crossgen2.win-x64.8.0.0.nupkg' -OutFile $zip
-                if ((Get-FileHash $zip).Hash -ne '5C9B5EE1E31331C6DC96850325AC030DE2618ACA1EBABF29F22F2D0E80B89FB5') { throw 'Unexpected compiler package' }
-                Expand-Archive $zip (Join-Path $client Compiler) -Force
-            } finally { if (Test-Path $zip) { Remove-Item $zip } }
-        }
-    }
+    if (!$Crossgen2 -or $Crossgen2 -eq 'auto') { $Crossgen2 = & "$PSScriptRoot\GetCrossgen2.ps1" }
     $extra = @((Resolve-Path -LiteralPath $Crossgen2).Path)
 }
 Push-Location $client

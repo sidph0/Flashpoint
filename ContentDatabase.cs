@@ -9,13 +9,12 @@ using Terraria;
 using Terraria.ModLoader;
 using Terraria.ModLoader.Core;
 
-// Only complete, branch-free overrides consisting of constant field stores.
-// The loader still constructs live instances and executes globals, variants and
-// every nonliteral SetDefaults. Never serialize a mod object or managed pointer.
+// Prefer typed programs; constant field snapshots cover remaining literal
+// overrides. Never serialize a mod object or managed pointer.
 public static class ContentDatabase
 {
     private readonly record struct Store(FieldInfo Field, object Value);
-    private sealed record Defaults(MethodInfo Method, Store[] Stores, bool Price);
+    private sealed record Defaults(MethodInfo Method, MethodBase Key, Store[] Stores, bool Price);
     private static readonly MethodInfo Buy = typeof(Item).GetMethod(nameof(Item.buyPrice));
     private static readonly MethodInfo Sell = typeof(Item).GetMethod(nameof(Item.sellPrice));
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, Defaults> Rows = new();
@@ -120,6 +119,9 @@ public static class ContentDatabase
                     row.Add((field.MetadataToken, value));
                 }
                 if (i != il.Count - 1 || row.Count == 0 || il[i-1].OpCode != OpCodes.Stfld) continue;
+                // Typed programs always take precedence, including during audit.
+                // Do not emit a second copy or resolve the same callback twice.
+                if (type.IsPublic && PackPrograms.Eligible(type, method)) continue;
                 writer.Write(method.MetadataToken.ToInt32());
                 writer.Write(usesPrice);
                 writer.Write(row.Count);
@@ -133,36 +135,46 @@ public static class ContentDatabase
     {
         if (!FixedPack.Active()) return;
         PackPrograms.Bind(mod, file, key);
+        active = true;
         var data = StartupCache.Current.Read(Forge.Slot(file) + ".defaults", 8 << 20, key);
         if (data == null || data.Length == 0) return;
-        active = true;
         using var reader = new BinaryReader(new MemoryStream(data, false));
+        var module = mod.ManifestModule;
+        var fields = new Dictionary<int, FieldInfo>();
         while (reader.BaseStream.Position < data.Length) {
-            var method = (MethodInfo)mod.ManifestModule.ResolveMethod(reader.ReadInt32());
+            var method = (MethodInfo)module.ResolveMethod(reader.ReadInt32());
             Type type = method.DeclaringType;
             Type entity = EntityType(type.BaseType.FullName);
             bool price = reader.ReadBoolean();
             int count = reader.ReadInt32();
             if (method.Name != "SetDefaults" || entity == null || count <= 0 || count > (data.Length - reader.BaseStream.Position) / 8)
                 throw new InvalidDataException("Invalid default snapshot");
+            if (PackPrograms.HasDefaults(type)) {
+                reader.BaseStream.Position += count * 8;
+                continue;
+            }
             var stores = new Store[count];
             for (int i = 0; i < count; i++) {
-                var field = typeof(Entity).Module.ResolveField(reader.ReadInt32());
+                int token = reader.ReadInt32();
+                if (!fields.TryGetValue(token, out var field)) fields.Add(token, field = typeof(Entity).Module.ResolveField(token));
                 int value = reader.ReadInt32();
-                if (!field.IsPublic || field.IsStatic || !field.DeclaringType.IsAssignableFrom(entity)) throw new InvalidDataException("Invalid snapshot field");
+                if (!field.IsPublic || field.IsStatic || field.IsInitOnly || !field.DeclaringType.IsAssignableFrom(entity) ||
+                    field.FieldType != typeof(float) && field.FieldType != typeof(int) && (field.FieldType != typeof(bool) || value is not (0 or 1)))
+                    throw new InvalidDataException("Invalid snapshot field");
                 object literal = field.FieldType == typeof(float) ? (object)BitConverter.Int32BitsToSingle(value) :
                     field.FieldType == typeof(bool) ? (object)(value != 0) : value;
                 stores[i] = new Store(field, literal);
             }
-            Rows.TryAdd(type, new Defaults(method, stores, price));
+            Rows.TryAdd(type, new Defaults(method, MonoMod.Core.Platforms.PlatformTriple.Current.GetIdentifiable(method), stores, price));
         }
     }
 
     public static bool Restore(ModType mod, Entity entity)
     {
-        if (mod is ModItem && active && PackPrograms.TryDefaults(mod)) return true;
-        if (!active || !Rows.TryGetValue(mod.GetType(), out var row) ||
-            Detours.Contains(MonoMod.Core.Platforms.PlatformTriple.Current.GetIdentifiable(row.Method)) ||
+        if (!active) return false;
+        if (PackPrograms.TryDefaults(mod)) return true;
+        if (!Rows.TryGetValue(mod.GetType(), out var row) ||
+            Detours.Contains(row.Key) || PackPrograms.EntityHooked(mod) ||
             row.Price && (Detours.Contains(Buy) || Detours.Contains(Sell))) return false;
         if (entity is Item) items++;
         else if (entity is NPC) npcs++;

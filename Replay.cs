@@ -3,10 +3,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using MonoMod.RuntimeDetour;
 using Terraria.ModLoader;
+using Terraria.ModLoader.Core;
 
-// Shadow registry: bind references to fresh instances in content order. Never
-// invoke a constructor or a mod callback a second time to validate replay.
+// Execute the bound registration program in content order. The optional shadow
+// audit observes actual AddContent results; it never re-runs a constructor or Load.
 public static class Replay
 {
     [Flags] private enum Effect : byte { Unknown = 0, Dynamic = 1, Register = 2, Constant = 4 }
@@ -15,20 +17,72 @@ public static class Replay
     private static readonly Dictionary<ILoadable, int> instances = new(ReferenceEqualityComparer.Instance);
     private static readonly Dictionary<object, int> entities = new(ReferenceEqualityComparer.Instance);
     private static bool recording;
+    private static BinaryReader previous;
+    private static int reused;
     internal static bool Complete { get; private set; }
     private static readonly bool Audit = Environment.GetCommandLineArgs().Contains("-auditload");
+
+    private static class Hooks
+    {
+        internal static readonly MethodDetourInfo Aggregate = DetourManager.GetDetourInfo(
+            typeof(LoaderUtils).GetMethod(nameof(LoaderUtils.ForEachAndAggregateExceptions)).MakeGenericMethod(typeof(Type)));
+        internal static readonly MethodDetourInfo Dispatch = DetourManager.GetDetourInfo(typeof(Mod).GetMethod(nameof(Mod.TryAutoload)));
+        internal static readonly MethodDetourInfo Standard = DetourManager.GetDetourInfo(typeof(ILoadable.AutoloadImpl).GetMethod(nameof(ILoadable.AutoloadImpl.Autoload)));
+    }
+
+    internal static bool AggregateDetoured => Hooks.Aggregate.IsDetoured;
+    internal static int Applied { get; private set; }
+
+    internal static void Execute(Mod mod, Type[] types, Registrar.Entry[] batch, HashSet<Type> disabled, Action<Type> fallback)
+    {
+        List<Exception> errors = null;
+        for (int i = 0; i < types.Length; i++) {
+            var type = types[i];
+            if (disabled?.Contains(type) == true) continue;
+            try {
+                // An earlier constructor or Load may have installed a hook. Decide
+                // before each operation; never retry an operation that has started.
+                var entry = batch[i];
+                if (entry == null || Hooks.Dispatch.IsDetoured || Hooks.Standard.IsDetoured) {
+                    fallback(type);
+                    continue;
+                }
+                Registrar.Invoke(mod, type, entry, true);
+                Applied++;
+            }
+            catch (Exception ex) {
+                ex.Data["contentType"] = type;
+                (errors ??= new()).Add(ex);
+            }
+        }
+        LoaderUtils.RethrowAggregatedExceptions((IReadOnlyCollection<Exception>)errors ?? Array.Empty<Exception>());
+    }
 
     public static void Begin()
     {
         Clear();
         Complete = false;
+        var cache = StartupCache.Current;
+        cache?.Prediction?.Start(cache);
+        Registrar.Reserve();
+        ArrayPreparation.Start();
         if (FixedPack.Active()) GlobalPlan.Begin();
-        recording = FixedPack.Active() && Audit;
+        if (FixedPack.Active() && Audit) Record(cache);
+    }
+
+    internal static void Record(StartupCache cache)
+    {
+        recording = true;
+        if (cache.Read("registration", 32 << 20) is { } data)
+            previous = new BinaryReader(new MemoryStream(data, false));
     }
 
     public static void Clear()
     {
         recording = false;
+        previous?.Dispose();
+        previous = null;
+        Applied = reused = 0;
         commands.Clear();
         instances.Clear();
         entities.Clear();
@@ -52,13 +106,40 @@ public static class Replay
             relation = entities.Count;
             entities.Add(entity, relation);
         }
-        // Effects are per operation. A literal defaults program never makes a
-        // whole Load callback safe to skip. Only the binding is replayed.
+        if (!instances.TryAdd(instance, commands.Count)) return;
         var effect = instance is ModSystem ? Effect.Dynamic : id >= 0 ? Effect.Register : Effect.Unknown;
         if (ContentDatabase.HasProgram(type)) effect |= Effect.Constant;
-        if (type.GetMethod("Load", Type.EmptyTypes)?.DeclaringType?.Assembly != typeof(Mod).Assembly) effect |= Effect.Dynamic;
-        if (!instances.TryAdd(instance, commands.Count)) return;
-        commands.Add(new Command(mod.Name, type.Module.ModuleVersionId, type.MetadataToken, id, relation, effect));
+        var current = new Command(mod.Name, type.Module.ModuleVersionId, type.MetadataToken, id, relation, effect);
+        // A matching module and token identify the same Load declaration. Reuse
+        // its classification, never the result of running Load or assigning IDs.
+        if (previous != null) {
+            if (Match(current, out var saved)) {
+                if (saved.Effects != Classify(type, effect)) throw new InvalidDataException("Registration effects differ");
+                commands.Add(saved);
+                reused++;
+                return;
+            }
+            previous.Dispose();
+            previous = null;
+        }
+        commands.Add(current with { Effects = Classify(type, effect) });
+    }
+
+    private static Effect Classify(Type type, Effect effect) =>
+        type.GetMethod("Load", Type.EmptyTypes)?.DeclaringType?.Assembly != typeof(Mod).Assembly ? effect | Effect.Dynamic : effect;
+
+    private static bool Match(Command current, out Command saved)
+    {
+        saved = default;
+        if (previous.BaseStream.Position == previous.BaseStream.Length) return false;
+        try {
+            string owner = previous.ReadString();
+            Span<byte> guid = stackalloc byte[16];
+            previous.BaseStream.ReadExactly(guid);
+            saved = new Command(owner, new Guid(guid), previous.ReadInt32(), previous.ReadInt32(), previous.ReadInt32(), (Effect)previous.ReadByte());
+            return saved == current || saved == (current with { Effects = current.Effects | Effect.Dynamic });
+        }
+        catch (Exception ex) when (ex is IOException or FormatException) { return false; }
     }
 
     private static void Write(BinaryWriter output, Command op)
@@ -75,26 +156,17 @@ public static class Replay
 
     public static void Finish(StartupCache cache)
     {
-        if (!recording) return;
+        if (!recording) {
+            if (Applied != 0) FastLoad.Mark($"Compiled registration dispatches: {Applied}");
+            return;
+        }
         recording = false;
         try {
-            using var stream = new MemoryStream();
-            using var writer = new BinaryWriter(stream);
-            foreach (var op in commands) Write(writer, op);
-            var bytes = stream.GetBuffer().AsSpan(0, (int)stream.Length);
-            var previous = cache.Read("registration", 32 << 20);
-            bool matched = previous != null && bytes.SequenceEqual(previous);
-            // Replay into an independent owner/type/ID registry only after the
-            // complete command stream has matched. A changed profile recaptures.
-            var slots = new Dictionary<(string, int), ILoadable>();
-            var links = new Dictionary<int, object>();
-            var live = new ILoadable[commands.Count];
-            foreach (var pair in instances) live[pair.Value] = pair.Key;
-            stream.Position = 0;
-            using var input = new BinaryReader(matched ? new MemoryStream(previous, false) : stream);
-            for (int i = 0; i < live.Length; i++) {
-                var op = new Command(input.ReadString(), new Guid(input.ReadBytes(16)), input.ReadInt32(), input.ReadInt32(), input.ReadInt32(), (Effect)input.ReadByte());
-                var obj = live[i];
+            bool matched = previous != null && previous.BaseStream.Position == previous.BaseStream.Length;
+            var slots = new Dictionary<(string, int), ILoadable>(commands.Count);
+            var links = new Dictionary<int, object>(entities.Count);
+            foreach (var (obj, index) in instances) {
+                var op = commands[index];
                 if (obj.GetType().MetadataToken != op.Token || obj.GetType().Module.ModuleVersionId != op.Kind)
                     throw new InvalidDataException("Shadow command does not match live type");
                 if (obj is not ModType content || op.Id < 0) continue;
@@ -115,8 +187,13 @@ public static class Replay
                 }
             }
             Complete = true;
-            if (!matched) cache.Save("registration", bytes);
-            FastLoad.Mark($"Replay shadow: {(matched ? "matched" : "captured")} {commands.Count} operations, {slots.Count} IDs, {links.Count} relationships");
+            if (!matched) {
+                using var stream = new MemoryStream();
+                using var writer = new BinaryWriter(stream);
+                foreach (var op in commands) Write(writer, op);
+                cache.Save("registration", stream.GetBuffer().AsSpan(0, (int)stream.Length));
+            }
+            FastLoad.Mark($"Replay shadow: {(matched ? "matched" : "captured")} {commands.Count} operations, {reused} reused, {slots.Count} IDs, {links.Count} relationships, {Applied} compiled dispatches");
         }
         finally { Clear(); }
     }

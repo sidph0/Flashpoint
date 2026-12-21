@@ -15,8 +15,8 @@ using Terraria.ModLoader.Core;
 
 public static class FixedPack
 {
-    private sealed record Image(string Archive, long Length, string Native, string Factories);
-    private sealed record Pack(string Engine, Dictionary<string, Image> Images);
+    private sealed record Image(string Archive, long Length, string Native, string Factories, string Closure);
+    private sealed record Pack(string Engine, Dictionary<string, Image> Images, string Compiler);
     private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "FixedPacks");
     private static readonly bool Enabled = Array.IndexOf(Environment.GetCommandLineArgs(), "-fixed") >= 0 &&
         Assembly.GetEntryAssembly() == typeof(Mod).Assembly && !Main.dedServ;
@@ -65,18 +65,48 @@ public static class FixedPack
     }
     private static string ImagePath(string dir, string name) => Path.Combine(dir, name + ".dll");
 
+    private static bool Matches(string path, string expected)
+    {
+        if (!File.Exists(path)) return false;
+        using var file = File.OpenRead(path);
+        return Hash(file) == expected;
+    }
+
     public static void Prepare(string profile, string compiler, IReadOnlyDictionary<string, TmodFile> files)
     {
         var dir = DirectoryFor(profile);
         Directory.CreateDirectory(dir);
+        using var compilerFile = File.OpenRead(compiler);
+        string tool = Hash(compilerFile);
+        string destination = Path.Combine(dir, "pack.json");
+        Pack previous = null;
+        if (File.Exists(destination)) {
+            try { previous = JsonSerializer.Deserialize<Pack>(File.ReadAllText(destination)); }
+            catch (JsonException) { Console.WriteLine("Forge: rebuilding unreadable native manifest"); }
+        }
+        var rebuild = new HashSet<string>(StringComparer.Ordinal);
         string input = Directory.CreateDirectory(Path.Combine(dir, "input-" + Guid.NewGuid().ToString("N"))).FullName;
         var images = new Dictionary<string, Image>();
         try {
             foreach (var (name, file) in files) {
+                string archive = Convert.ToHexString(file.Hash);
+                string closure = Convert.ToHexString(Forge.Key(file));
+                string path = ImagePath(dir, name);
+                if (previous?.Engine == Engine && previous.Compiler == tool && previous.Images != null &&
+                    previous.Images.TryGetValue(name, out var old) && old?.Archive == archive && old.Closure == closure &&
+                    Matches(path, old.Native) && Matches(path + ".factories", old.Factories)) {
+                    images.Add(name, old);
+                    continue;
+                }
+                rebuild.Add(name);
                 using var opened = file.Open();
                 byte[] bytes = file.GetModAssembly();
                 File.WriteAllBytes(ImagePath(input, name), bytes);
-                images.Add(name, new Image(Convert.ToHexString(file.Hash), bytes.LongLength, null, null));
+                images.Add(name, new Image(archive, bytes.LongLength, null, null, closure));
+            }
+            if (rebuild.Count == 0 && previous?.Images.Count == images.Count) {
+                Console.WriteLine($"Fixed pack: {images.Count} native mod images ready, 0 rebuilt, {images.Count} reused");
+                return;
             }
             var client = Path.GetDirectoryName(typeof(Mod).Assembly.Location);
             var refs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -87,35 +117,41 @@ public static class FixedPack
                 refs.TryAdd(Path.GetFileName(path), path);
             }
             string response = Path.Combine(input, "references.rsp");
-            File.WriteAllLines(response, refs.Values.Append(Path.Combine(input, "*.dll")).Select(path => "-r:\"" + path + "\""));
-            var names = files.Keys.ToArray();
+            var references = files.Keys.Select(name => ImagePath(rebuild.Contains(name) ? input : dir, name));
+            File.WriteAllLines(response, refs.Values.Concat(references).Select(path => "-r:\"" + path + "\""));
+            void Compile(string source) {
+                var start = new ProcessStartInfo(compiler) { UseShellExecute = false };
+                foreach (string arg in new[] { source, "@" + response, "--targetos", "windows", "--targetarch", "x64", "--parallelism", "2", "-O", "-o", source + ".r2r" })
+                    start.ArgumentList.Add(arg);
+                using var job = Process.Start(start);
+                job.WaitForExit();
+                if (job.ExitCode != 0) throw new InvalidOperationException($"Crossgen2 failed for {source}");
+            }
+            // Keep generated helpers separate from mod references.
+            string helpers = Directory.CreateDirectory(Path.Combine(input, "helpers")).FullName;
+            var names = rebuild.ToArray();
             var outputs = new Image[names.Length];
             Parallel.For(0, names.Length, new ParallelOptions { MaxDegreeOfParallelism = 3 }, i => {
                 var name = names[i];
                 string original = ImagePath(input, name);
-                string output = original + ".r2r";
-                var start = new ProcessStartInfo(compiler) { UseShellExecute = false };
-                foreach (string arg in new[] { original, "@" + response, "--targetos", "windows", "--targetarch", "x64", "--parallelism", "2", "-O", "-o", output })
-                    start.ArgumentList.Add(arg);
-                using var job = Process.Start(start);
-                job.WaitForExit();
-                if (job.ExitCode != 0) throw new InvalidOperationException($"Crossgen2 failed for {name}");
-                using var file = File.OpenRead(output);
-                string factories = original + ".factories";
+                Compile(original);
+                using var file = File.OpenRead(original + ".r2r");
+                string factories = ImagePath(helpers, name);
                 FactoryCompiler.Write(original, factories);
-                using var built = File.OpenRead(factories);
+                Compile(factories);
+                using var built = File.OpenRead(factories + ".r2r");
                 outputs[i] = images[name] with { Native = Hash(file), Factories = Hash(built) };
             });
             for (int i = 0; i < names.Length; i++) {
                 var name = names[i];
                 images[name] = outputs[i];
                 File.Move(ImagePath(input, name) + ".r2r", ImagePath(dir, name), true);
-                File.Move(ImagePath(input, name) + ".factories", ImagePath(dir, name) + ".factories", true);
+                File.Move(ImagePath(helpers, name) + ".r2r", ImagePath(dir, name) + ".factories", true);
             }
             var manifest = Path.Combine(input, "pack.json");
-            File.WriteAllText(manifest, JsonSerializer.Serialize(new Pack(Engine, images)));
-            File.Move(manifest, Path.Combine(dir, "pack.json"), true);
-            Console.WriteLine($"Fixed pack: {names.Length} native mod images ready");
+            File.WriteAllText(manifest, JsonSerializer.Serialize(new Pack(Engine, images, tool)));
+            File.Move(manifest, destination, true);
+            Console.WriteLine($"Fixed pack: {images.Count} native mod images ready, {names.Length} rebuilt, {images.Count - names.Length} reused");
         }
         finally { Directory.Delete(input, true); }
     }
@@ -162,6 +198,16 @@ public static class FixedPack
         catch { result.Dispose(); throw; }
     }
 
+    internal static bool Covers(HashSet<string> enabled) => prepared?.IsCompletedSuccessfully == true &&
+        enabled.Count > 0 && enabled.SetEquals(prepared.Result.Pack.Images.Keys);
+
+    internal static bool Selected(TmodFile file)
+    {
+        var task = prepared;
+        return task?.IsCompletedSuccessfully == true && task.Result.Pack.Images.TryGetValue(file.Name, out var image) &&
+            image.Archive == Convert.ToHexString(file.Hash);
+    }
+
     public static void Begin(TmodFile[] files)
     {
         if (!Enabled) return;
@@ -176,13 +222,12 @@ public static class FixedPack
         FastLoad.Mark($"Fixed pack validated: {files.Length} archives");
     }
 
-    internal static Stream OpenFactories(Assembly mod)
+    internal static FileStream OpenFactories(Assembly mod)
     {
         var name = AssemblyLoadContext.GetLoadContext(mod).Name;
         var file = File.OpenRead(ImagePath(folder, name) + ".factories");
         try {
             if (Hash(file) != active.Images[name].Factories) throw new InvalidDataException("Changed registration assembly");
-            file.Position = 0;
             return file;
         }
         catch { file.Dispose(); throw; }
@@ -220,7 +265,6 @@ public static class FixedPack
         ReleasePins();
         if (Debugger.IsAttached || Program.LaunchParameters.ContainsKey("-dumpasm")) return;
         if (loaded != active.Images.Count) throw new InvalidDataException("Not all fixed-pack assemblies were loaded");
-        PackPrograms.Reserve();
         FastLoad.Mark($"Loaded {loaded} fixed-pack mod images");
     }
 }

@@ -5,8 +5,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
+using System.Threading.Tasks;
 using Terraria.ModLoader.Core;
 
 // One replaceable generation per installation. Only data, never executable code.
@@ -14,13 +16,62 @@ public sealed class StartupCache
 {
     public static StartupCache Current { get; private set; }
     private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "StartupCache");
-    private const int MaxAssets = 128 * 1024 * 1024;
+    // Physical availability and the GC's process/container limit can differ.
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    private struct MemoryStatus
+    {
+        [FieldOffset(0)] public int Size;
+        [FieldOffset(16)] public long AvailablePhysical;
+    }
+    [DllImport("kernel32.dll")]
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
+
+    private static int MemoryBudget()
+    {
+        var info = GC.GetGCMemoryInfo();
+        long available = info.TotalAvailableMemoryBytes - GC.GetTotalMemory(false);
+        var status = new MemoryStatus { Size = 64 };
+        if (OperatingSystem.IsWindows() && GlobalMemoryStatusEx(ref status)) available = Math.Min(available, status.AvailablePhysical);
+        else if (info.MemoryLoadBytes > 0) available = Math.Min(available, info.HighMemoryLoadThresholdBytes - info.MemoryLoadBytes);
+        // Allow room for decoded assets, the retained image cache and its write buffer.
+        return (int)Math.Clamp(available / 32, 0, 256 << 20);
+    }
+
+    internal const int MaxAssetSize = 32 << 20;
+    internal readonly int AssetBudget;
+    internal long InflateTicks;
+    private readonly HashSet<long> reserved = new();
     private readonly string folder;
     private readonly Snapshot snapshot;
-    public static void BeginRead() => Snapshot.Begin(Root);
+    public static void BeginRead()
+    {
+        Snapshot.Begin(Root);
+        if (!FixedPack.Collectible()) PrepareImages();
+    }
+
+    // The texture file is not part of warm.bin. Validate its payload while the
+    // graphics thread starts, but never bind it before the ordered key is known.
+    private static Task<(byte[] Key, byte[] Data)> pendingImages;
+    private static void PrepareImages()
+    {
+        pendingImages ??= Task.Run(() => {
+            var path = Path.Combine(Root, "textures");
+            if (!File.Exists(path)) return default;
+            try {
+                using var file = File.OpenRead(path);
+                if (file.Length < 64 || file.Length > MemoryBudget() + 64L) return default;
+                var key = new byte[32];
+                file.ReadExactly(key);
+                var data = ReadPayload(file);
+                return (key, data);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return default; }
+        });
+    }
     private readonly byte[] key;
     private readonly Dictionary<TmodFile, int> ids = new();
     internal IEnumerable<TmodFile> Files => ids.Keys;
+    internal readonly bool HasDiscovery;
     private readonly ConcurrentDictionary<long, ArraySegment<byte>> images = new();
     private int bytes, hits, indexes, dirty;
     internal readonly AssetPrediction Prediction;
@@ -43,15 +94,27 @@ public sealed class StartupCache
     public static void Start(TmodFile[] files, bool offline = false)
     {
         Registrar.Reset();
+        FastLoad.ResetProgress();
         PackIndex.Restored = PackIndex.Indexed = 0;
         Current = new StartupCache(Root, files, offline);
+        if (!offline && LoadProfile.Audit) LoadProfile.Start();
         if (!offline) Current.Hooks = new HookPreparation(Current);
     }
     public static void Reset()
     {
         var cache = Current;
+        if (LoadProfile.Audit) LoadProfile.Finish(save: false);
+        Stop(cache);
+        cache?.snapshot?.Dispose();
+    }
+
+    private static void Stop(StartupCache cache)
+    {
         Current = null;
+        FastLoad.ResetProgress();
+        ArrayPreparation.Reset();
         AudioReplay.Finish();
+        cache?.Prediction?.Stop();
         cache?.Hooks?.Dispose();
     }
 
@@ -63,30 +126,49 @@ public sealed class StartupCache
         hash.AppendData(typeof(TmodFile).Module.ModuleVersionId.ToByteArray());
         foreach (var file in files) {
             ids.Add(file, ids.Count);
+            if (file.Name == DiscoveryIndex.Name) HasDiscovery = true;
             hash.AppendData(file.Hash);
         }
         key = hash.GetHashAndReset();
         if (!offline) {
             snapshot = Snapshot.Acquire();
+            AssetBudget = MemoryBudget();
             ReadImages();
             Prediction = new AssetPrediction(this);
         }
     }
 
-    internal byte[] Read(string name, int max, byte[] artifactKey = null)
+    private static byte[] ReadPayload(FileStream file)
     {
-        if (snapshot?.Find(name, max, artifactKey ?? key) is { } saved) return saved;
+        Span<byte> checksum = stackalloc byte[32];
+        file.ReadExactly(checksum);
+        var data = GC.AllocateUninitializedArray<byte>((int)file.Length - 64);
+        file.ReadExactly(data);
+        return checksum.SequenceEqual(SHA256.HashData(data)) ? data : null;
+    }
+
+    internal Stream OpenSection(string name, int max, byte[] artifactKey)
+    {
+        var stream = snapshot?.Open(name, max, artifactKey ?? key);
+        if (stream != null) return stream;
+        return ReadFile(name, max, artifactKey) is { } data ? new MemoryStream(data, false) : null;
+    }
+
+    internal byte[] Read(string name, int max, byte[] artifactKey = null) =>
+        snapshot?.Find(name, max, artifactKey ?? key) ?? ReadFile(name, max, artifactKey);
+
+    private byte[] ReadFile(string name, int max, byte[] artifactKey)
+    {
         string path = Path.Combine(folder, name);
         if (!File.Exists(path)) return null;
         try {
             using var file = File.OpenRead(path);
             if (file.Length < 64 || file.Length > max + 64L) return null;
-            Span<byte> header = stackalloc byte[64];
+            Span<byte> header = stackalloc byte[32];
             file.ReadExactly(header);
-            if (!header[..32].SequenceEqual(artifactKey ?? key)) return null;
-            byte[] data = GC.AllocateUninitializedArray<byte>((int)file.Length - 64);
-            file.ReadExactly(data);
-            if (!header[32..].SequenceEqual(SHA256.HashData(data))) return null;
+            if (!header.SequenceEqual(artifactKey ?? key)) return null;
+            var data = ReadPayload(file);
+            if (data == null) return null;
             snapshot?.Keep(name, artifactKey ?? key, data);
             return data;
         }
@@ -144,7 +226,14 @@ public sealed class StartupCache
 
     private void ReadImages()
     {
-        byte[] data = Read("textures", MaxAssets);
+        var early = folder == Root ? Interlocked.Exchange(ref pendingImages, null) : null;
+        byte[] data;
+        if (early == null) data = Read("textures", AssetBudget);
+        else {
+            var prepared = early.GetAwaiter().GetResult();
+            if (prepared.Data == null || prepared.Data.Length > AssetBudget || !key.AsSpan().SequenceEqual(prepared.Key)) return;
+            data = prepared.Data;
+        }
         if (data == null) return;
         for (int pos = 0; pos < data.Length;) {
             if (data.Length - pos < 12) { images.Clear(); return; }
@@ -164,9 +253,40 @@ public sealed class StartupCache
         if (cache != null && FixedPack.Active() && (entry.Name.EndsWith(".ogg", StringComparison.Ordinal) || entry.Name.EndsWith(".wav", StringComparison.Ordinal)))
             return AudioReplay.Track(file, entry, file.GetStream(entry, independent));
         if (cache == null || !independent || !file.IsOpen || !entry.IsCompressed ||
-            entry.Length is < 12 or > 1048576 || !entry.Name.EndsWith(".rawimg", StringComparison.Ordinal) ||
+            entry.Length is < 12 or > MaxAssetSize || !entry.Name.EndsWith(".rawimg", StringComparison.Ordinal) ||
             !cache.ids.TryGetValue(file, out int index)) return file.GetStream(entry, independent);
         return cache.Image(file, entry, ((long)index << 32) | (uint)entry.Offset);
+    }
+
+    internal bool ReserveImages(List<(long Id, TmodFile.FileEntry Entry)> warm)
+    {
+        // All historical segments share one byte[]. Drop it as a unit only if
+        // stale entries would displace one of this run's higher-priority images.
+        int needed = 0;
+        foreach (var (id, entry) in warm)
+            if (!images.TryGetValue(id, out var old) || old.Count != entry.Length) needed += entry.Length + 12;
+        if (needed == 0) return false;
+        if (needed > AssetBudget - bytes) {
+            images.Clear();
+            bytes = 0;
+            dirty = 1;
+        }
+        foreach (var (id, entry) in warm) {
+            if (images.TryGetValue(id, out var old)) {
+                if (old.Count == entry.Length) continue;
+                images.TryRemove(id, out _);
+            }
+            reserved.Add(id);
+            bytes += entry.Length + 12;
+        }
+        return true;
+    }
+
+    internal bool NeedsImage(TmodFile.FileEntry entry, long id) => reserved.Contains(id) && !images.ContainsKey(id);
+
+    internal void WarmImage(TmodFile file, TmodFile.FileEntry entry, long id)
+    {
+        if (NeedsImage(entry, id)) Image(file, entry, id).Dispose();
     }
 
     private Stream Image(TmodFile file, TmodFile.FileEntry entry, long id)
@@ -175,25 +295,35 @@ public sealed class StartupCache
             Interlocked.Increment(ref hits);
             return new MemoryStream(data.Array, data.Offset, data.Count, writable: false);
         }
-        int cost = entry.Length + 12;
-        if (Interlocked.Add(ref bytes, cost) > MaxAssets) {
+        int cost = reserved.Contains(id) ? 0 : entry.Length + 12;
+        if (cost != 0 && Interlocked.Add(ref bytes, cost) > AssetBudget) {
             Interlocked.Add(ref bytes, -cost);
             return file.GetStream(entry, true);
         }
-        using var input = file.GetStream(entry, true);
-        var raw = Loading.ReadEntry(input, entry.Length);
-        if (images.TryAdd(id, new ArraySegment<byte>(raw))) Interlocked.Exchange(ref dirty, 1);
-        else Interlocked.Add(ref bytes, -cost);
-        return new MemoryStream(raw, writable: false);
+        try {
+            using var input = file.GetStream(entry, true);
+            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+            var raw = Loading.ReadEntry(input, entry.Length);
+            Interlocked.Add(ref InflateTicks, System.Diagnostics.Stopwatch.GetTimestamp() - start);
+            if (images.TryAdd(id, new ArraySegment<byte>(raw))) {
+                cost = 0;
+                Interlocked.Exchange(ref dirty, 1);
+            }
+            return new MemoryStream(raw, writable: false);
+        }
+        finally { if (cost != 0) Interlocked.Add(ref bytes, -cost); }
     }
 
     public static void Finish()
     {
         var cache = Current;
-        Reset();
+        using var mapped = cache?.snapshot;
+        Stop(cache);
         if (cache == null) return;
+        if (LoadProfile.Audit) LoadProfile.Finish(save: true);
         ItemTemplates.Finish();
         Replay.Finish(cache);
+        Registrar.Remember(cache);
         GlobalPlan.Finish();
         Ingredients.Clear();
         ContentDatabase.Finish();
@@ -209,7 +339,7 @@ public sealed class StartupCache
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
             FastLoad.Mark("Cannot persist startup snapshot; using individual artifacts.");
         }
-        cache.Prediction?.Finish(cache, cache.ids);
+        cache.Prediction?.Finish(cache);
         FastLoad.Mark($"MonoMod IL batches: {HookBatch.Count}");
         if (cache.dirty != 0) {
             using var data = new MemoryStream(cache.bytes);

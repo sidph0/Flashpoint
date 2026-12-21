@@ -79,8 +79,7 @@ public static class Loading
         CriticalPath.Run(parents, start, prepare, token);
     }
 
-    // Pure type inspection only. Attribute constructors, user code, stable sorting
-    // and the actual registrations still run in the original tML sequence.
+    // Only inspect metadata here. Attribute constructors and mod callbacks stay live.
     private sealed class Candidates
     {
         public readonly List<Type> Content = new();
@@ -88,12 +87,17 @@ public static class Loading
         public Candidates(Assembly assembly, AssemblyLoadContext context = null)
         {
             var types = AssemblyManager.GetLoadableTypes(assembly);
+            long start = LoadProfile.Audit ? Stopwatch.GetTimestamp() : 0;
             var flags = context == null ? null : Forge.Index(context, assembly, types, offline: false);
+            long bound = LoadProfile.Audit ? Stopwatch.GetTimestamp() : 0;
             for (int i = 0; i < types.Length; i++) {
                 int kind = flags == null ? Classification(types[i]) : flags[i * 5 + 4];
                 if ((kind & 1) != 0) Config.Add(types[i]);
                 if ((kind & 2) != 0) Content.Add(types[i]);
             }
+            if (context != null) PackIndex.Prepare(assembly, FileOf(context), types, Content);
+            if (context != null && LoadProfile.Audit)
+                FastLoad.Mark($"{assembly.GetName().Name}: type and factory binding {Stopwatch.GetElapsedTime(start, bound).TotalMilliseconds:F2} ms; registration index {Stopwatch.GetElapsedTime(bound).TotalMilliseconds:F2} ms for {Content.Count} types");
         }
     }
 

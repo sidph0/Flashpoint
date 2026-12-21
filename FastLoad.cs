@@ -86,10 +86,13 @@ public static class FastLoad
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         var seen = new HashSet<RuntimeMethodHandle>();
         var result = new List<MethodInfo>();
-        foreach (Type type in types)
+        foreach (Type type in types) {
+            // Only HookPreparation knows which generated originals this pack uses.
+            if (type.Module == typeof(Mod).Module && type.IsNestedPrivate && type.Name == "<Flashpoint>") continue;
             foreach (MethodInfo method in type.GetMethods(flags))
                 if (!method.IsAbstract && !method.ContainsGenericParameters && seen.Add(method.MethodHandle) && method.GetMethodBody() != null)
                     result.Add(method);
+        }
         total = result.Count;
         return result;
     }
@@ -113,6 +116,28 @@ public static class FastLoad
         }
     }
 
+    // JITModsAsync and the registration pass both visit mods in pack order.
+    private static int registering = -1, compiling = -1;
+    public static void Registering(Mod mod)
+    {
+        PackIndex.RegisteredOrder = -1;
+        Volatile.Write(ref registering, Array.IndexOf(ModLoader.Mods, mod));
+    }
+    public static void Compiling(Mod mod) => Volatile.Write(ref compiling, Array.IndexOf(ModLoader.Mods, mod));
+    public static void RegistrationDone() => Volatile.Write(ref registering, int.MaxValue);
+    internal static void ResetProgress() => registering = compiling = -1;
+
+    internal static int Width(int cores, int registration, int jit, long pending, bool hooks, bool assets)
+    {
+        int width = registration == int.MaxValue ? cores :
+            registration < 0 || jit < 0 ? cores * 3 / 4 :
+            jit > registration + 1 ? cores / 2 : cores - 1;
+        if (pending >= cores) width = Math.Min(width, cores / 2);
+        if (hooks) width -= Math.Clamp(cores / 4, 1, 3);
+        if (assets) width--;
+        return Math.Max(1, width);
+    }
+
     private const int BatchSize = 8;
     private const int WindowSize = 256;
 
@@ -120,9 +145,11 @@ public static class FastLoad
     {
         public readonly MethodBase[] Methods;
         public readonly int[] Costs;
-        public Window(MethodBase[] methods)
+        public readonly int Constructors;
+        public Window(MethodBase[] methods, int constructors)
         {
             Methods = methods;
+            Constructors = constructors;
             Costs = new int[(methods.Length + BatchSize - 1) / BatchSize];
         }
 
@@ -150,6 +177,30 @@ public static class FastLoad
         private BinaryReader reader;
         private int hits;
         private int count;
+        private int minimum = int.MaxValue, maximum, last, changes;
+        private int samples, busy, contended, hookOverlap, assetOverlap, both;
+
+        public int Sample()
+        {
+            int cores = Environment.ProcessorCount;
+            long pending = ThreadPool.PendingWorkItemCount;
+            bool hooks = StartupCache.Current?.Hooks?.Completion.IsCompleted == false;
+            bool assets = AssetPrediction.Reading;
+            int width = Width(cores, Volatile.Read(ref registering), Volatile.Read(ref compiling), pending, hooks, assets);
+            samples++;
+            if (pending >= cores) {
+                busy++;
+                if (hooks || assets) contended++;
+            }
+            if (hooks) hookOverlap++;
+            if (assets) assetOverlap++;
+            if (hooks && assets) both++;
+            if (last != 0 && width != last) changes++;
+            minimum = Math.Min(minimum, width);
+            maximum = Math.Max(maximum, width);
+            last = width;
+            return width;
+        }
 
         private bool ReadCosts(int signature, int[] costs)
         {
@@ -171,50 +222,68 @@ public static class FastLoad
             return false;
         }
 
-        public IEnumerable<(Window Window, int Index)> Schedule(IEnumerable<MethodBase> candidates)
+        public IEnumerable<(Window Window, int Index)> Schedule(IEnumerable<MethodBase> candidates, CancellationToken token)
         {
-            // Keep the cold path streaming. With a matching plan, use a bounded
-            // lookahead to start expensive batches before nearby cheap ones.
             PriorityQueue<(Window, int), (int, int)> queue = null;
-            // One producer evaluates tML's filters in order. Workers can start on the
-            // first window while the producer discovers the rest of the mod.
+            PriorityQueue<MethodBase, (uint, int)> constructors = null;
+            int cursor = -1;
+            // Keep signatures and cost slots in their original v1 order. Only substitute
+            // approved constructors in their reserved slots, after matching the plan.
+            (Window, int) Dispatch(Window window, int index)
+            {
+                int end = Math.Min(window.Constructors, (index + 1) * BatchSize);
+                for (int i = index * BatchSize; i < end; i++) window.Methods[i] = constructors.Dequeue();
+                return (window, index);
+            }
+
+            // One producer evaluates tML's filters in order. Start the first window
+            // immediately; only a matching plan permits up to four windows of lookahead.
             foreach (var methods in candidates.Chunk(WindowSize)) {
-                // Prioritize content constructors without stopping workers to scan
-                // ahead or changing the order in which tML filters candidates.
+                token.ThrowIfCancellationRequested();
+                if (queue == null || queue.Count == 0) {
+                    int mod = Volatile.Read(ref compiling);
+                    cursor = mod >= 0 && mod == Volatile.Read(ref registering) ? PackIndex.RegisteredOrder : -1;
+                }
                 int first = 0;
                 for (int i = 0; i < methods.Length; i++) {
                     if (methods[i] is ConstructorInfo ctor && !ctor.IsStatic && typeof(ILoadable).IsAssignableFrom(ctor.DeclaringType)) {
+                        int order = PackIndex.RegistrationOrder(ctor.DeclaringType);
+                        // Wrap already visited types behind upcoming and unindexed ones.
+                        constructors ??= new();
+                        constructors.Enqueue(ctor, (unchecked((uint)(order - cursor - 1)), count + i));
                         (methods[i], methods[first]) = (methods[first], methods[i]);
                         first++;
                     }
                 }
-                var window = new Window(methods);
+                var window = new Window(methods, first);
                 if (count == 0 && methods.Length == WindowSize) {
                     name = methods[0].Module.Assembly.GetName().Name;
                     string root = Path.GetDirectoryName(Assembly.GetEntryAssembly().Location);
                     file = Path.Combine(root, "JitPlans", "v1", methods[0].Module.ModuleVersionId + ".bin");
                 }
                 count += methods.Length;
+                bool planned = false;
                 if (file != null) {
                     int signature = window.Signature();
-                    bool planned = ReadCosts(signature, window.Costs);
+                    planned = ReadCosts(signature, window.Costs);
                     windows.Add((signature, window.Costs));
-                    if (planned) {
-                        queue ??= new();
-                        for (int i = 0; i < window.Costs.Length; i++) {
-                            int priority = i * BatchSize < first ? int.MinValue : ~window.Costs[i];
-                            queue.Enqueue((window, i), (priority, count + i));
-                        }
-                        // Drain the first window immediately, then schedule in groups of four.
-                        if (hits == 1 || queue.Count >= 4 * WindowSize / BatchSize)
-                            while (queue.Count > 0) yield return queue.Dequeue();
-                        continue;
-                    }
                 }
-                while (queue?.Count > 0) yield return queue.Dequeue();
-                for (int i = 0; i < window.Costs.Length; i++) yield return (window, i);
+                if (!planned && !(queue?.Count > 0)) {
+                    for (int i = 0; i < window.Costs.Length; i++) yield return Dispatch(window, i);
+                    continue;
+                }
+                queue ??= new();
+                for (int i = 0; i < window.Costs.Length; i++) {
+                    int priority = i * BatchSize < first ? -1 : int.MaxValue - Math.Max(0, window.Costs[i]);
+                    queue.Enqueue((window, i), (priority, count + i));
+                }
+                if (!planned || hits == 1 || queue.Count >= 4 * WindowSize / BatchSize)
+                    while (queue.TryDequeue(out var batch, out _)) yield return Dispatch(batch.Item1, batch.Item2);
             }
-            while (queue?.Count > 0) yield return queue.Dequeue();
+            while (queue?.Count > 0) {
+                var (window, index) = queue.Dequeue();
+                yield return Dispatch(window, index);
+            }
         }
 
         public void Close() => reader?.Dispose();
@@ -222,7 +291,9 @@ public static class FastLoad
         public void Finish(TimeSpan elapsed)
         {
             if (file == null) return;
-            Log.Info($"{name}: {count} methods in {elapsed.TotalMilliseconds:F0} ms; JIT plan {hits}/{windows.Count} windows reused");
+            Log.Info($"{name}: {count} methods in {elapsed.TotalMilliseconds:F0} ms; JIT plan {hits}/{windows.Count} windows reused; " +
+                $"JIT workers {minimum}-{maximum}, {changes} changes; {samples} window samples: pool busy {busy} " +
+                $"({contended} with background work), hooks {hookOverlap}, assets {assetOverlap}, both {both}");
             if (hits == windows.Count) return;
             Directory.CreateDirectory(Path.GetDirectoryName(file));
             string temp = file + "." + Guid.NewGuid().ToString("N");
@@ -245,12 +316,26 @@ public static class FastLoad
         var plan = new Plan();
         try {
             token.ThrowIfCancellationRequested();
-            // Leave CPU time for the single registration thread, runtime hooks and asset uploads.
-            var options = new ParallelOptions {
-                CancellationToken = token,
-                MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount * 3 / 4)
-            };
-            await Parallel.ForEachAsync(plan.Schedule(methods), options, (work, cancel) => {
+            var options = new ParallelOptions { CancellationToken = token };
+            using var batches = plan.Schedule(methods, token).GetEnumerator();
+            int width = plan.Sample(), issued = 0;
+            // ForEachAsync serializes MoveNext. Keep the same workers across steady
+            // windows; only drain and restart the loop when its width must change.
+            IEnumerable<(Window, int)> UntilResize()
+            {
+                if (issued != 0) yield return batches.Current; // Held across a resize.
+                while (batches.MoveNext()) {
+                    issued++;
+                    if (issued > 1 && (issued - 1) % (WindowSize / BatchSize) == 0) {
+                        width = plan.Sample();
+                        if (width != options.MaxDegreeOfParallelism) yield break;
+                    }
+                    yield return batches.Current;
+                }
+                width = 0;
+            }
+            ValueTask Compile((Window, int) work, CancellationToken cancel)
+            {
                 var (window, index) = work;
                 int end = Math.Min(window.Methods.Length, (index + 1) * BatchSize);
                 long begin = Stopwatch.GetTimestamp();
@@ -260,7 +345,11 @@ public static class FastLoad
                 }
                 window.Costs[index] = (int)Math.Min(int.MaxValue, Stopwatch.GetTimestamp() - begin);
                 return ValueTask.CompletedTask;
-            }).ConfigureAwait(false);
+            }
+            while (width != 0) {
+                options.MaxDegreeOfParallelism = width;
+                await Parallel.ForEachAsync(UntilResize(), options, Compile).ConfigureAwait(false);
+            }
         }
         finally { plan.Close(); }
         try { plan.Finish(Stopwatch.GetElapsedTime(start)); }

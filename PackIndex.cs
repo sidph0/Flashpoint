@@ -17,12 +17,29 @@ public sealed class PackIndex
     public static int Restored, Indexed;
     private static readonly ConditionalWeakTable<Assembly, PackIndex> Plans = new();
     private readonly Dictionary<Type, (int Offset, int Count)> methods = new();
-    private readonly HashSet<Type> standard = new();
-    private readonly HashSet<Type> conditional = new();
+    private byte[] registration;
+    private Registrar.Entry[] batch;
+    internal static volatile int RegisteredOrder = -1;
+    internal static int RegistrationOrder(Type type) => Registrar.Order(type);
+    private readonly List<Type> conditional = new();
     private readonly int[] tokens;
     private readonly Type[] content;
-    private static readonly Type[] Standard = { typeof(ILoadable).GetInterfaces().Single(IsAutoload) };
+    private static readonly Type Standard = typeof(ILoadable).GetInterfaces().Single(IsAutoload);
     private static bool IsAutoload(Type contract) => contract.IsGenericType && contract.GetGenericTypeDefinition() == typeof(IAutoload<>);
+
+    // Low bits retain the dispatch and conditional flags. Upper bits describe
+    // sealed engine metadata, never the outcome of a mod's live filter.
+    private static byte Describe(Type type)
+    {
+        byte flags = Registrar.Describe(type);
+        if (Attribute.IsDefined(type, typeof(AutoloadAttribute), true)) flags |= 2;
+        bool standard = false;
+        foreach (var contract in type.GetInterfaces()) {
+            if (contract == Standard) standard = true;
+            else if (IsAutoload(contract)) return flags;
+        }
+        return standard ? (byte)(flags | 1) : flags;
+    }
 
     // An attribute can execute arbitrary code or depend on the current profile.
     // Do not run it in Forge. Leave that type's method filtering to the live loader.
@@ -66,9 +83,7 @@ public sealed class PackIndex
                 writer.Write(type.MetadataToken);
                 byte flags = 0;
                 if (FastLoad.HasAutoloader(type)) {
-                    var contracts = type.GetInterfaces().Where(IsAutoload).ToArray();
-                    if (contracts.SequenceEqual(Standard)) flags |= 1;
-                    if (Attribute.IsDefined(type, typeof(AutoloadAttribute), inherit: true)) flags |= 2;
+                    flags = Describe(type);
                     ordered.Add(i);
                 }
                 writer.Write(flags);
@@ -89,30 +104,74 @@ public sealed class PackIndex
         StartupCache.Current.Save(Forge.Slot(file) + ".modules", modules.ToArray(), key);
     }
 
-    private PackIndex(Assembly assembly, byte[] data, out Type[] types)
+    // A collectible context must still run tML's dependency checks. Bind only
+    // registration metadata, never a persisted list of allowed types or methods.
+    internal static void Prepare(Assembly assembly, TmodFile file, Type[] types, List<Type> candidates)
     {
-        using var reader = new BinaryReader(new MemoryStream(data, false));
+        if (!Plans.TryGetValue(assembly, out var plan)) {
+            using var data = StartupCache.Current.OpenSection(Slot(file, assembly), 64 << 20, Forge.Key(file));
+            if (data != null) plan = new PackIndex(assembly, data, out _, types);
+            if (plan?.content == null) plan = new PackIndex(candidates);
+            else System.Threading.Interlocked.Increment(ref Restored);
+            Plans.Add(assembly, plan);
+        }
+        plan.batch = Registrar.Index(plan.content, plan.registration);
+        plan.registration = null;
+    }
+
+    private PackIndex(List<Type> candidates)
+    {
+        var flags = new byte[candidates.Count];
+        for (int i = 0; i < candidates.Count; i++) {
+            flags[i] = Describe(candidates[i]);
+            if ((flags[i] & 2) != 0) conditional.Add(candidates[i]);
+        }
+        content = new Type[candidates.Count];
+        registration = new byte[candidates.Count];
+        int position = 0;
+        foreach (int index in Enumerable.Range(0, candidates.Count).OrderBy(i => candidates[i].FullName, StringComparer.InvariantCulture)) {
+            content[position] = candidates[index];
+            registration[position++] = flags[index];
+        }
+    }
+
+    private PackIndex(Assembly assembly, Stream data, out Type[] types, Type[] live = null)
+    {
+        using var reader = new BinaryReader(data, System.Text.Encoding.UTF8, leaveOpen: true);
         var module = assembly.ManifestModule;
         int count = reader.ReadInt32();
         if ((uint)count > data.Length / 9) throw new InvalidDataException("Invalid type count");
-        types = new Type[count];
-        var list = new List<int>();
+        types = live ?? new Type[count];
+        if (count != types.Length) return;
+        var list = live == null ? new List<int>() : null;
+        var metadata = new byte[count];
         for (int i = 0; i < count; i++) {
-            var type = types[i] = module.ResolveType(reader.ReadInt32());
-            byte flags = reader.ReadByte();
-            if ((flags & 1) != 0) standard.Add(type);
-            if ((flags & 2) != 0) conditional.Add(type);
+            int token = reader.ReadInt32();
+            if (live != null && live[i].MetadataToken != token) return;
+            if (live == null) types[i] = module.ResolveType(token);
+            var type = types[i];
+            metadata[i] = reader.ReadByte();
+            if ((metadata[i] & 2) != 0) conditional.Add(type);
             int n = reader.ReadInt32();
             if (n == LiveFilter) continue;
             if ((uint)n > data.Length / 4) throw new InvalidDataException("Invalid method count");
+            if (live != null) {
+                reader.BaseStream.Position += n * sizeof(int);
+                continue;
+            }
             methods.Add(type, (list.Count, n));
             for (int j = 0; j < n; j++) list.Add(reader.ReadInt32());
         }
-        tokens = list.ToArray();
+        tokens = list?.ToArray();
         int size = reader.ReadInt32();
         if ((uint)size > types.Length) throw new InvalidDataException("Invalid content count");
         content = new Type[size];
-        for (int i = 0; i < size; i++) content[i] = types[reader.ReadInt32()];
+        registration = new byte[size];
+        for (int i = 0; i < size; i++) {
+            int index = reader.ReadInt32();
+            content[i] = types[index];
+            registration[i] = metadata[index];
+        }
     }
 
     public static Dictionary<Assembly, Type[]> Restore(AssemblyLoadContext context)
@@ -123,7 +182,7 @@ public sealed class PackIndex
         var result = new Dictionary<Assembly, Type[]>();
         var pending = new Dictionary<Assembly, PackIndex>();
         foreach (var assembly in context.Assemblies) {
-            var data = StartupCache.Current.Read(Slot(Loading.FileOf(context), assembly), 64 << 20, key);
+            using var data = StartupCache.Current.OpenSection(Slot(Loading.FileOf(context), assembly), 64 << 20, key);
             if (data == null) return null;
             var plan = new PackIndex(assembly, data, out var types);
             result.Add(assembly, types);
@@ -134,27 +193,41 @@ public sealed class PackIndex
         return result;
     }
 
+    private static bool Enabled(Type type) => AutoloadAttribute.GetValue(type).NeedsAutoloading;
+
+    private HashSet<Type> Disabled(Assembly assembly)
+    {
+        if (Audit && !content.SequenceEqual(Loading.ContentTypes(assembly).OrderBy(t => t.FullName, StringComparer.InvariantCulture)))
+            throw new InvalidDataException($"Registration manifest differs for {assembly.GetName().Name}");
+        // The original Where runs before OrderBy. Evaluate attributes in
+        // discovery order, before the first constructor can change config.
+        HashSet<Type> disabled = null;
+        foreach (var type in conditional)
+            if (!Enabled(type)) (disabled ??= new()).Add(type);
+        return disabled;
+    }
+
     public static IEnumerable<Type> Ordered(Assembly assembly)
     {
-        if (Plans.TryGetValue(assembly, out var plan)) {
-            if (Audit && !plan.content.SequenceEqual(Loading.ContentTypes(assembly).OrderBy(t => t.FullName, StringComparer.InvariantCulture)))
-                throw new InvalidDataException($"Registration manifest differs for {assembly.GetName().Name}");
-            if (plan.conditional.Count == 0) return plan.content;
-            return plan.content.Where(t => !plan.conditional.Contains(t) || Enabled(t));
+        if (!Plans.TryGetValue(assembly, out var plan))
+            return Loading.ContentTypes(assembly).Where(Enabled).OrderBy(t => t.FullName, StringComparer.InvariantCulture);
+        var disabled = plan.Disabled(assembly);
+        return disabled == null ? plan.content : plan.content.Where(t => !disabled.Contains(t));
+    }
+
+    public static void ForEachAndAggregateExceptions(Assembly assembly, Action<Type> action)
+    {
+        if (Plans.TryGetValue(assembly, out var plan) && plan.batch != null && action.Target is Mod mod &&
+            action == (Action<Type>)mod.TryAutoload && !Replay.AggregateDetoured) {
+            Replay.Execute(mod, plan.content, plan.batch, plan.Disabled(assembly), action);
+            return;
         }
-        return Loading.ContentTypes(assembly).Where(Enabled).OrderBy(t => t.FullName, StringComparer.InvariantCulture);
-        static bool Enabled(Type type) => AutoloadAttribute.GetValue(type).NeedsAutoloading;
+        LoaderUtils.ForEachAndAggregateExceptions(Ordered(assembly), action);
     }
 
     // Use the original tML implementation, including any detours, without
     // constructing an enumerator and resolving a generic dispatch per type.
-    public static bool TryStandard(Mod mod, Type type)
-    {
-        if (!Plans.TryGetValue(type.Assembly, out var plan) || !plan.standard.Contains(type)) return false;
-        try { ILoadable.AutoloadImpl.Autoload(mod, type); }
-        catch (Exception e) { throw new TargetInvocationException(e); }
-        return true;
-    }
+    public static bool TryStandard(Mod mod, Type type) => Registrar.Dispatch(mod, type);
 
     public static IEnumerable<Type> Contracts(Type type) => type.GetInterfaces().Where(IsAutoload);
 

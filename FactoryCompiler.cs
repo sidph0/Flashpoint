@@ -33,23 +33,36 @@ internal static class FactoryCompiler
             owner.Methods.Add(factory);
         }
         PackPrograms.Emit(mod, owner);
+        RecipePlan.Emit(mod, owner);
         code.Write(output);
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, Type> Factories = new();
     internal static Type Helpers(Assembly mod) => Factories.GetValue(mod, static assembly => {
         using var input = FixedPack.OpenFactories(assembly);
-        return AssemblyLoadContext.GetLoadContext(assembly).LoadFromStream(input).GetType("Flashpoint.Constructors", true);
+        // Loading by validated, pinned path lets CoreCLR map the ReadyToRun image.
+        return AssemblyLoadContext.GetLoadContext(assembly).LoadFromAssemblyPath(input.Name).GetType("Flashpoint.Constructors", true);
     });
 
     internal static void Bind(Assembly mod, List<Type> types)
     {
         if (types.Count == 0) return;
-        var factory = Helpers(mod);
+        BindFactories(Helpers(mod), types);
+    }
+
+    // Named reflection scans the entire generated method table for every type.
+    // Index names once; resolving every return type would load optional dependencies.
+    internal static void BindFactories(Type factory, List<Type> types)
+    {
+        var constructors = new Dictionary<int, MethodInfo>(types.Count);
+        foreach (var method in factory.GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly)) {
+            if (method.Name.StartsWith("Create", StringComparison.Ordinal))
+                constructors.Add(int.Parse(method.Name.AsSpan(6)), method);
+        }
         foreach (var type in types) {
             if (!type.IsPublic) continue;
-            var create = factory.GetMethod("Create" + type.MetadataToken, BindingFlags.Public | BindingFlags.Static);
-            if (create?.ReturnType != type) throw new InvalidDataException("Factory type does not match mod");
+            if (!constructors.TryGetValue(type.MetadataToken, out var create) || create.ReturnType != type)
+                throw new InvalidDataException("Factory type does not match mod");
             Registrar.Bind(type, create.CreateDelegate<Func<ILoadable>>());
         }
     }

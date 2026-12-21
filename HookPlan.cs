@@ -18,7 +18,7 @@ public static class HookPlan
     private const string Edit = "Main_DoDraw_UpdateCameraPosition_IL";
     private const string Capture = "CapturePreTruncateScreenPosition";
     private static readonly ConditionalWeakTable<Assembly, Plan> Plans = new();
-    private sealed record Plan(MethodInfo Edit, MethodInfo Call, int Position);
+    private sealed record Plan(MethodInfo Edit, MethodInfo Call, int Position, MethodInfo Second = null);
     private static readonly string[] Lighting = { "PreRenderPhase", "DoColors" };
     private static readonly ConditionalWeakTable<Assembly, Plan[]> LightEdits = new();
 
@@ -46,6 +46,10 @@ public static class HookPlan
             var start = body.First(i => i.MatchNewobj<System.Diagnostics.Stopwatch>());
             writer.Write(body.IndexOf(start));
         }
+        var draw = engine.GetType("Terraria.Main").Methods.Single(m => m.Name == "DoDraw").Body.Instructions;
+        var timers = draw.Where(i => i.MatchNewobj<System.Diagnostics.Stopwatch>()).Take(2).ToArray();
+        if (timers.Length != 2) throw new InvalidDataException("Changed DoDraw timers");
+        writer.Write(draw.IndexOf(timers[1]));
         StartupCache.Current.Save(Forge.Slot(file) + ".edit", data.ToArray(), key);
     }
 
@@ -56,16 +60,18 @@ public static class HookPlan
             return;
         }
         if (assembly.ManifestModule.ModuleVersionId != Version) return;
-        var bytes = StartupCache.Current.Read(Forge.Slot(file) + ".edit", 20, key);
-        if (bytes?.Length != 20) return;
+        var bytes = StartupCache.Current.Read(Forge.Slot(file) + ".edit", 24, key);
+        if (bytes?.Length != 24) return;
         const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
         var memory = assembly.GetType("TempestHighFPSAndPerformance.MemoryOptimizationSystem", true);
-        var lights = new Plan[Lighting.Length];
+        var lights = new Plan[Lighting.Length + 1];
         for (int i = 0; i < Lighting.Length; i++) {
             var patch = memory.GetMethod("Patch" + Lighting[i] + "Stopwatch", flags);
             var shared = memory.GetMethod(i == 0 ? "GetSharedPreRenderStopwatch" : "GetSharedDoColorsStopwatch", flags);
             lights[i] = new Plan(patch, shared, BitConverter.ToInt32(bytes, 12 + i * 4));
         }
+        lights[^1] = new Plan(memory.GetMethod("PatchDoDrawStopwatches", flags), memory.GetMethod("GetSharedDoDrawStopwatch0", flags),
+            BitConverter.ToInt32(bytes, 20), memory.GetMethod("GetSharedDoDrawStopwatch20", flags));
         LightEdits.Add(assembly, lights);
         Type owner = assembly.GetType(Owner, true);
         var edit = owner.GetMethod(Edit, flags);
@@ -74,7 +80,7 @@ public static class HookPlan
             Plans.Add(assembly, new Plan(edit, capture, BitConverter.ToInt32(bytes, 8)));
     }
 
-    public static byte[] SourceBytes(byte[] original, MethodBase source) => CalamityPlan.SourceBytes(original, source);
+    public static MethodInfo GenerateApplied(MonoMod.Utils.DynamicMethodDefinition body) => CalamityPlan.Generate(body);
     public static MonoMod.Utils.DynamicMethodDefinition Editable(MonoMod.Utils.DynamicMethodDefinition source, object state) =>
         CalamityPlan.Editable(source, state);
 
@@ -85,22 +91,34 @@ public static class HookPlan
             lights.FirstOrDefault(entry => entry.Edit == apply.Method) is { } light &&
             apply.GetInvocationList().Length == 1 && !PackPrograms.Hooked(light.Edit)) {
             context.Invoke(il => {
-                // Relocations from preceding hooks must not change first-match semantics.
-                for (int i = 0; i <= light.Position && i < il.Instrs.Count; i++) {
+                // Mixed chains can move either allocation. Resolve the first two
+                // in the current body, never the offsets from a different chain.
+                Instruction first = null, second = null;
+                for (int i = 0; i < il.Instrs.Count; i++) {
                     var op = il.Instrs[i];
                     if (!op.MatchNewobj<System.Diagnostics.Stopwatch>()) continue;
-                    if (i != light.Position) break;
-                    op.OpCode = OpCodes.Call;
-                    op.Operand = il.Import(light.Call);
-                    FastLoad.Mark($"Linked lighting: {light.Edit.Name} at {i}");
-                    return;
+                    if (first == null) first = op; else second = op;
+                    if (light.Second == null || second != null) break;
                 }
-                apply(il);
+                if (first == null || light.Second != null && second == null) { apply(il); return; }
+                if (PackPrograms.Audit) {
+                    apply(il);
+                    if (!first.MatchCall(light.Call) || second != null && !second.MatchCall(light.Second))
+                        throw new InvalidDataException("Draw chain differs from compiled allocation plan");
+                } else {
+                    first.OpCode = OpCodes.Call;
+                    first.Operand = il.Import(light.Call);
+                    if (second != null) {
+                        second.OpCode = OpCodes.Call;
+                        second.Operand = il.Import(light.Second);
+                    }
+                }
+                FastLoad.Mark($"Linked lighting: {light.Edit.Name} at {il.Instrs.IndexOf(second ?? first)} (original {light.Position})");
             });
             return;
         }
         if (apply.Target != null || !Plans.TryGetValue(apply.Method.Module.Assembly, out var plan) ||
-            apply.Method != plan.Edit || apply.GetInvocationList().Length != 1) {
+            apply.Method != plan.Edit || apply.GetInvocationList().Length != 1 || PackPrograms.Hooked(plan.Edit)) {
             context.Invoke(apply);
             return;
         }

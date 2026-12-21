@@ -16,6 +16,25 @@ public sealed class AssetIndex
     public IReadOnlyList<TmodFile.FileEntry> Effects { get; }
     public IReadOnlyList<string> Languages { get; }
 
+    // tML builds these together in TmodFile.Read. Offsets are cumulative; a
+    // zero-length entry may share the following entry's offset.
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "fileTable")]
+    private static extern ref TmodFile.FileEntry[] Table(TmodFile file);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "files")]
+    internal static extern ref IDictionary<string, TmodFile.FileEntry> Entries(TmodFile file);
+
+    internal static TmodFile.FileEntry AtOffset(TmodFile file, int offset)
+    {
+        var table = Table(file);
+        int low = 0, high = table.Length;
+        while (low < high) {
+            int middle = low + ((high - low) >> 1);
+            if (table[middle].Offset <= offset) low = middle + 1;
+            else high = middle;
+        }
+        return low > 0 && table[low - 1].Offset == offset ? table[low - 1] : null;
+    }
+
     public static AssetIndex For(TmodFile file) => Archives.GetValue(file, static f => new AssetIndex(f));
     private AssetIndex(TmodFile file)
     {

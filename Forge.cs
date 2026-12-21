@@ -18,7 +18,6 @@ public static class Forge
     private const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
     private static readonly ConditionalWeakTable<Assembly, Dictionary<Type, byte>> Hooks = new();
     private static readonly ConditionalWeakTable<TmodFile, byte[]> Keys = new();
-    private static readonly bool Generate = Array.IndexOf(Environment.GetCommandLineArgs(), "-generatedregistration") >= 0;
     private static int built, reused, tables;
 
     // Key by the actual loaded dependency closure (including present weak references),
@@ -75,20 +74,17 @@ public static class Forge
             return null;
         });
         if (!offline) {
+            if (FixedPack.Active() && cache.HasDiscovery) DiscoveryIndex.Bind(file, types, key);
             HookPlan.Bind(assembly, file, key);
+            HookBatch.Bind(assembly, file, key);
             ContentDatabase.Bind(assembly, file, key);
             var map = new Dictionary<Type, byte>();
-            var direct = Generate ? new List<Type>() : null;
             for (int i = 0; i < types.Length; i++) {
                 byte flags = data[i * 5 + 4];
                 if ((flags & 8) != 0) map.Add(types[i], flags);
-                if ((flags & 4) != 0) direct?.Add(types[i]);
             }
             if (map.Count != 0) Hooks.Add(assembly, map);
-            if (direct != null) {
-                if (FixedPack.Active()) FactoryCompiler.Bind(assembly, direct);
-                else Registrar.Prepare(assembly, direct);
-            }
+            Registrar.Install(assembly, types, data);
         }
         return data;
     }
@@ -97,9 +93,9 @@ public static class Forge
     {
         if (!Keys.TryGetValue(file, out var key)) return parse(file, culture);
         string slot = Slot(file) + "." + culture.Name + ".lang";
-        byte[] data = StartupCache.Current?.Read(slot, 64 * 1024 * 1024, key);
+        using var data = StartupCache.Current?.OpenSection(slot, 64 * 1024 * 1024, key);
         if (data != null) {
-            using var input = new BinaryReader(new MemoryStream(data, writable: false));
+            using var input = new BinaryReader(data);
             var result = new Pairs();
             while (input.BaseStream.Position < data.Length) result.Add((input.ReadString(), input.ReadString()));
             return result;
@@ -134,16 +130,28 @@ public static class Forge
         ItemTemplates.Compile(engine);
         var targets = new Dictionary<int, (int Size, bool Edit)>();
         foreach (var file in files) {
+            var key = Key(file);
+            var slot = Slot(file) + ".hook-targets";
+            var stored = StartupCache.Current.Read(slot, 1 << 20, key);
+            void Merge(int token, int size, bool edit) => targets[token] = (size, edit || targets.GetValueOrDefault(token).Edit);
+            if (stored != null && stored.Length % 9 == 0) {
+                for (int i = 0; i < stored.Length; i += 9)
+                    Merge(BitConverter.ToInt32(stored, i), BitConverter.ToInt32(stored, i + 4), stored[i + 8] != 0);
+                continue;
+            }
             using var handle = file.Open();
             using var bytes = new MemoryStream(file.GetModAssembly(), writable: false);
             using var mod = Mono.Cecil.ModuleDefinition.ReadModule(bytes);
-            if (Keys.TryGetValue(file, out var key)) {
+            if (key != null) {
                 ContentDatabase.Compile(mod, file, key);
                 Presentation.Compile(mod.Mvid, file, key);
                 AudioReplay.Compile(file, mod.Mvid, StartupCache.Current, key);
                 ResourcePlan.Compile(mod, file, key);
                 HookPlan.Compile(mod, engine, file, key);
+                HookBatch.Compile(mod, file, key);
             }
+            using var hints = new MemoryStream();
+            using var writer = new BinaryWriter(hints);
             foreach (var member in mod.GetMemberReferences()) {
                 if (member.DeclaringType.Scope?.Name != "TerrariaHooks" || !member.Name.StartsWith("add_", StringComparison.Ordinal) ||
                     !accessors.TryGetValue(member.FullName, out var target)) continue;
@@ -151,8 +159,13 @@ public static class Forge
                 var method = owner?.Methods.FirstOrDefault(m => m.Name == target.Name && m.FullName == target.FullName);
                 if (method == null || !method.HasBody || method.HasGenericParameters || owner.HasGenericParameters) continue;
                 int token = method.MetadataToken.ToInt32();
-                targets[token] = (method.Body.CodeSize, targets.GetValueOrDefault(token).Edit || member.DeclaringType.Name.StartsWith("IL_", StringComparison.Ordinal));
+                bool edit = member.DeclaringType.Name.StartsWith("IL_", StringComparison.Ordinal);
+                Merge(token, method.Body.CodeSize, edit);
+                writer.Write(token);
+                writer.Write(method.Body.CodeSize);
+                writer.Write(edit);
             }
+            StartupCache.Current.Save(slot, hints.GetBuffer().AsSpan(0, (int)hints.Length), key);
         }
         var selected = targets.OrderByDescending(e => e.Value.Size).Take(HookPreparation.Limit).ToArray();
         using var stream = new MemoryStream();
@@ -217,8 +230,11 @@ public static class Forge
                 !PackIndex.Complete(file, key)) {
                 EnsureCode(context);
                 var asm = Loading.CodeOf(context);
-                Index(context, asm, AssemblyManager.GetLoadableTypes(asm), true);
-                PackPrograms.Compile(file, AssemblyManager.GetLoadableTypes(asm), key);
+                var types = AssemblyManager.GetLoadableTypes(asm);
+                Index(context, asm, types, true);
+                PackPrograms.Compile(file, types, key);
+                if (StartupCache.Current.HasDiscovery)
+                    StartupCache.Current.Save(Slot(file) + ".discovery", DiscoveryIndex.Compile(types), key);
                 PackIndex.Build(context, file, key);
                 built++;
             } else reused++;

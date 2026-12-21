@@ -185,6 +185,7 @@ public static class Presentation
     internal static void Prepare(Mod mod)
     {
         if (!FixedPack.Active()) return;
+        StoragePlan.Prepare(mod.Code, hooks);
         if (mod.Code.ManifestModule.ModuleVersionId == Storage) {
             var build = mod.Code.GetType("MagicStorage.Common.Systems.MagicCache", true).GetMethod("PostSetupRecipes");
             if (!DetourManager.GetDetourInfo(build).IsDetoured) {

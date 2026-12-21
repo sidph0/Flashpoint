@@ -9,19 +9,33 @@ using System.Threading.Tasks;
 using MonoMod.Utils;
 using Terraria.ModLoader;
 
-// Prepare the original, unmodified method bodies only. MonoMod still installs
-// every detour and executes its manipulators synchronously in registration order.
+// MonoMod still owns every subscription, the live chain and its undo handles.
 public sealed class HookPreparation : IDisposable
 {
     internal const int Limit = 384;
     private static readonly Module Engine = typeof(Mod).Module;
-    private static readonly ConditionalWeakTable<DynamicMethodDefinition, MethodInfo> Generated = new();
+    private static readonly bool Audit = Array.IndexOf(Environment.GetCommandLineArgs(), "-auditload") >= 0;
+    private sealed record Prepared(MethodInfo Method, long Ticks);
+    private sealed class Usage
+    {
+        internal long Installs, Rebuilds, Prepared;
+        internal int Copies;
+        // Installs include rebuilds. Don't charge them twice, or demote a hot
+        // target just because its original was already prepared this time.
+        internal long Cost => Math.Max(Installs, Rebuilds) + Prepared;
+    }
+    private static readonly ConditionalWeakTable<DynamicMethodDefinition, Prepared> Generated = new();
     private readonly ConcurrentDictionary<MethodBase, DynamicMethodDefinition> ready = new();
-    private readonly ConcurrentDictionary<int, long> costs = new();
-    private readonly ConcurrentDictionary<DynamicMethodDefinition, DynamicMethodDefinition> edits = new();
-    private readonly ConcurrentDictionary<int, long> editCosts = new();
-    private int editHits;
+    private readonly ConcurrentDictionary<int, Usage> costs = new();
+    private readonly ConcurrentDictionary<(DynamicMethodDefinition Source, int Copy), DynamicMethodDefinition> edits = new();
+    private int installed, rebuilds, updates;
+    private long installTicks, rebuildTicks, updateTicks;
+    public int Installed => installed;
+    public int Rebuilds => rebuilds;
+    public int ChainUpdates => updates;
+    private int editHits, originals;
     public int EditHits => editHits;
+    public int Originals => originals;
     private readonly CancellationTokenSource stop = new();
     private readonly Task workers;
     private int used;
@@ -31,6 +45,8 @@ public sealed class HookPreparation : IDisposable
     internal static byte[] SeedKey(IEnumerable<Terraria.ModLoader.Core.TmodFile> files)
     {
         using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        // Adding private trampoline types can renumber engine MethodDefs.
+        hash.AppendData(typeof(HookPreparation).Module.ModuleVersionId.ToByteArray());
         hash.AppendData(Engine.ModuleVersionId.ToByteArray());
         foreach (var file in System.Linq.Enumerable.OrderBy(files, f => f.Name, StringComparer.Ordinal)) hash.AppendData(file.Hash);
         return hash.GetHashAndReset();
@@ -40,9 +56,13 @@ public sealed class HookPreparation : IDisposable
     {
         byte[] saved = cache.Read("hooks", Limit * sizeof(int));
         byte[] prior = cache.Read("il-edits", Limit * sizeof(int));
-        var predicted = new HashSet<int>();
-        if (prior != null && prior.Length % sizeof(int) == 0)
-            for (int i = 0; i < prior.Length; i += sizeof(int)) predicted.Add(BitConverter.ToInt32(prior, i));
+        var predicted = new Dictionary<int, int>();
+        if (prior != null && prior.Length % sizeof(int) == 0) {
+            for (int i = 0; i < prior.Length; i += sizeof(int)) {
+                int token = BitConverter.ToInt32(prior, i);
+                predicted[token] = predicted.GetValueOrDefault(token) + 1;
+            }
+        }
         if (saved == null) {
             byte[] seed = cache.Read("hook-seed", Limit * 5, SeedKey(cache.Files));
             if (seed != null && seed.Length % 5 == 0) {
@@ -50,7 +70,7 @@ public sealed class HookPreparation : IDisposable
                 for (int i = 0; i < seed.Length; i += 5) {
                     int token = BitConverter.ToInt32(seed, i);
                     BitConverter.TryWriteBytes(saved.AsSpan(i / 5 * sizeof(int)), token);
-                    if (seed[i + 4] != 0) predicted.Add(token);
+                    if (seed[i + 4] != 0) predicted.TryAdd(token, 1);
                 }
                 FastLoad.Mark($"Using {seed.Length / 5} Forge hook hints");
             }
@@ -66,25 +86,26 @@ public sealed class HookPreparation : IDisposable
                     if ((token >> 24) != 6) return; // Only MethodDef tokens in this exact engine module.
                     try {
                         var target = Engine.ResolveMethod(token);
-                        if (!Eligible(target) || target.GetMethodBody() == null) return;
+                        if (!Eligible(target)) return;
+                        int copies = predicted.GetValueOrDefault(token);
+                        var compiled = Original(target);
+                        if (compiled != null) {
+                            // Crossgen2 can leave a very large body for the JIT.
+                            if (FixedPack.Active()) MonoMod.Core.Platforms.PlatformTriple.Current.Compile(compiled);
+                            if (copies == 0) return;
+                        }
+                        else if (target.GetMethodBody() == null) return;
                         var start = Stopwatch.GetTimestamp();
                         var definition = new DynamicMethodDefinition(target);
                         try {
-                            var method = definition.Generate();
-                            // Generate emits IL but the detour thread otherwise pays for
-                            // the dynamic method's first native compilation synchronously.
-                            if (FixedPack.Active()) MonoMod.Core.Platforms.PlatformTriple.Current.Compile(method);
-                            Generated.Add(definition, method);
-                            costs.TryAdd(token, Stopwatch.GetTimestamp() - start);
-                            if (predicted.Contains(token)) {
-                                long begin = Stopwatch.GetTimestamp();
-                                edits[definition] = new DynamicMethodDefinition(definition);
-                                editCosts[token] = Stopwatch.GetTimestamp() - begin;
+                            if (compiled == null) {
+                                var method = definition.Generate();
+                                if (FixedPack.Active()) MonoMod.Core.Platforms.PlatformTriple.Current.Compile(method);
+                                Generated.Add(definition, new Prepared(method, Stopwatch.GetTimestamp() - start));
                             }
-                            if (!ready.TryAdd(target, definition)) {
-                                if (edits.TryRemove(definition, out var extra)) extra.Dispose();
-                                definition.Dispose();
-                            }
+                            for (int n = 1; n <= copies && !stop.IsCancellationRequested; n++)
+                                edits[(definition, n)] = new DynamicMethodDefinition(definition);
+                            if (!ready.TryAdd(target, definition)) definition.Dispose();
                         }
                         catch { definition.Dispose(); throw; }
                     }
@@ -97,34 +118,86 @@ public sealed class HookPreparation : IDisposable
     }
 
     private static bool Eligible(MethodBase method) => method is MethodInfo && method.Module == Engine &&
-        !method.IsGenericMethod && !method.DeclaringType.IsGenericType && !method.IsAbstract;
+        !method.IsGenericMethod && method.DeclaringType is { IsGenericType: false } && !method.IsAbstract;
+
+    private Usage For(MethodBase target) => costs.GetOrAdd(target.MetadataToken, static _ => new Usage());
+
+    public static long Begin() => StartupCache.Current?.Hooks == null ? 0 : Stopwatch.GetTimestamp();
+
+    public static void Record(long start, MethodBase target, string operation, object callback)
+    {
+        if (start == 0 || StartupCache.Current?.Hooks is not { } plan) return;
+        long elapsed = Stopwatch.GetTimestamp() - start;
+        bool install = operation is "AddDetour" or "AddILHook";
+        if (install) {
+            Interlocked.Increment(ref plan.installed);
+            Interlocked.Add(ref plan.installTicks, elapsed);
+        }
+        else if (operation == "UpdateEndOfChain") {
+            Interlocked.Increment(ref plan.rebuilds);
+            Interlocked.Add(ref plan.rebuildTicks, elapsed);
+        }
+        else {
+            Interlocked.Increment(ref plan.updates);
+            Interlocked.Add(ref plan.updateTicks, elapsed);
+        }
+        if (Eligible(target)) {
+            var cost = plan.For(target);
+            if (install) Interlocked.Add(ref cost.Installs, elapsed);
+            else Interlocked.Add(ref cost.Rebuilds, elapsed);
+        }
+        if (Audit) {
+            LoadProfile.Hook(start, elapsed);
+            var method = callback is Delegate edit ? edit.Method : callback as MethodInfo;
+            string by = method == null ? "" : $" by {method.DeclaringType?.FullName}.{method.Name}";
+            FastLoad.Mark($"MonoMod {operation} {target.DeclaringType?.FullName}.{target.Name}{by}: {elapsed * 1000.0 / Stopwatch.Frequency:F3} ms");
+        }
+    }
+
+    // The build emits one private static copy for each unambiguous hot method,
+    // with an explicit receiver. No token or executable input comes from a hint.
+    private static MethodInfo Original(MethodBase target) => target.DeclaringType
+        .GetNestedType("<Flashpoint>", BindingFlags.NonPublic)?.GetMethod(target.Name, BindingFlags.Static | BindingFlags.NonPublic);
+
+    // Called only on the factory's standard IL-clone fallback. On-only detours
+    // never need a Cecil graph, including for the very large vanilla AI bodies.
+    public static bool TryOriginal(ref DynamicMethodDefinition il, MethodBase target, ref MethodInfo saved, ref MethodInfo result)
+    {
+        if (saved != null || StartupCache.Current?.Hooks is not { } plan || !Eligible(target) ||
+            Original(target) is not { } body || PackPrograms.Hooked(body)) return false;
+        result = saved = body;
+        il = null;
+        Interlocked.Increment(ref plan.originals);
+        return true;
+    }
+
+    // Late ILHook after an ordinary Hook: materialize once, from the actual
+    // source (never from a detour), and retain it in both MonoMod owners.
+    public static bool Materialize(MethodBase target, MethodInfo method, ref DynamicMethodDefinition saved, ref DynamicMethodDefinition result)
+    {
+        if (!Eligible(target) || method == null || method != Original(target)) return false;
+        result = saved = Clone(target);
+        return true;
+    }
 
     public static DynamicMethodDefinition Clone(MethodBase target)
     {
         var plan = StartupCache.Current?.Hooks;
         if (plan == null || !Eligible(target)) return new DynamicMethodDefinition(target);
         // Do not block a detour lock on another thread in the runtime/JIT.
-        if (plan.ready.TryRemove(target, out var prepared)) {
-            Interlocked.Increment(ref plan.used);
-            return prepared;
-        }
-        return new DynamicMethodDefinition(target);
+        if (plan.ready.TryRemove(target, out var prepared)) Interlocked.Increment(ref plan.used);
+        else prepared = new DynamicMethodDefinition(target);
+        CalamityPlan.Capture(target, prepared);
+        return prepared;
     }
 
     public static MethodInfo Generate(DynamicMethodDefinition definition)
     {
-        if (Generated.TryGetValue(definition, out var result)) {
-            Generated.Remove(definition);
-            return result;
-        }
+        if (!Generated.TryGetValue(definition, out var result)) return definition.Generate();
+        Generated.Remove(definition);
         var plan = StartupCache.Current?.Hooks;
-        if (plan == null || !Eligible(definition.OriginalMethod)) return definition.Generate();
-        long start = Stopwatch.GetTimestamp();
-        var generated = definition.Generate();
-        long elapsed = Stopwatch.GetTimestamp() - start;
-        if (elapsed >= Stopwatch.Frequency / 10000)
-            plan.costs[definition.OriginalMethod.MetadataToken] = elapsed;
-        return generated;
+        if (plan != null) Interlocked.Add(ref plan.For(definition.OriginalMethod).Prepared, result.Ticks);
+        return result.Method;
     }
 
     // A chain update needs a pristine, mutable copy. Never share a transformed
@@ -133,49 +206,43 @@ public sealed class HookPreparation : IDisposable
     {
         var plan = StartupCache.Current?.Hooks;
         if (plan == null || !Eligible(source.OriginalMethod)) return new DynamicMethodDefinition(source);
-        if (plan.edits.TryRemove(source, out var copy)) {
-            Interlocked.Increment(ref plan.editHits);
-            return copy;
-        }
-        long start = Stopwatch.GetTimestamp();
-        var result = new DynamicMethodDefinition(source);
-        plan.editCosts.TryAdd(source.OriginalMethod.MetadataToken, Stopwatch.GetTimestamp() - start);
-        return result;
+        int n = Interlocked.Increment(ref plan.For(source.OriginalMethod).Copies);
+        if (!plan.edits.TryRemove((source, n), out var copy)) return new DynamicMethodDefinition(source);
+        Interlocked.Increment(ref plan.editHits);
+        return copy;
     }
 
     internal void Finish(StartupCache cache)
     {
-        var entries = new List<KeyValuePair<int, long>>(costs);
-        long Cost(KeyValuePair<int, long> entry) => entry.Value + editCosts.GetValueOrDefault(entry.Key);
-        entries.Sort((a, b) => Cost(b).CompareTo(Cost(a)));
+        var entries = new List<KeyValuePair<int, Usage>>(costs);
+        entries.Sort((a, b) => b.Value.Cost.CompareTo(a.Value.Cost));
         int count = Math.Min(Limit, entries.Count);
-        byte[] data = new byte[count * sizeof(int)];
-        for (int i = 0; i < count; i++) BitConverter.TryWriteBytes(data.AsSpan(i * sizeof(int)), entries[i].Key);
-        cache.Save("hooks", data);
+        Span<byte> data = stackalloc byte[Limit * sizeof(int)];
+        for (int i = 0; i < count; i++) BitConverter.TryWriteBytes(data[(i * sizeof(int))..], entries[i].Key);
+        cache.Save("hooks", data[..(count * sizeof(int))]);
+        // Preserve the token stream format and the existing total copy budget.
+        // A repeated token requests another independent, never-mutated body.
         int n = 0;
-        for (int i = 0; i < count; i++) {
-            int token = entries[i].Key;
-            if (editCosts.ContainsKey(token)) BitConverter.TryWriteBytes(data.AsSpan(n++ * sizeof(int)), token);
+        for (int i = 0; i < count && n < Limit; i++) {
+            var entry = entries[i];
+            for (int j = 0; j < entry.Value.Copies && n < Limit; j++)
+                BitConverter.TryWriteBytes(data[(n++ * sizeof(int))..], entry.Key);
         }
-        cache.Save("il-edits", data.AsSpan(0, n * sizeof(int)));
+        cache.Save("il-edits", data[..(n * sizeof(int))]);
+        double ms = 1000.0 / Stopwatch.Frequency;
+        FastLoad.Mark($"MonoMod: {installed} installs {installTicks * ms:F1} ms inclusive; {rebuilds} IL rebuilds {rebuildTicks * ms:F1} ms; {updates} chain updates {updateTicks * ms:F1} ms");
         FastLoad.Mark($"Editable hook bodies: {editHits} reused, {n} scheduled");
-        FastLoad.Mark($"Original hook bodies: {used} reused, {count} scheduled for next load");
+        FastLoad.Mark($"Original hook bodies: {originals} precompiled, {used} prepared IL reused, {count} scheduled for next load");
     }
 
     public void Dispose()
     {
         stop.Cancel();
         workers.GetAwaiter().GetResult();
-        foreach (var source in edits.Keys) {
-            if (!edits.TryRemove(source, out var unusedCopy)) continue;
-            editCosts.TryRemove(source.OriginalMethod.MetadataToken, out _);
-            unusedCopy.Dispose();
-        }
-        foreach (var target in ready.Keys) {
-            if (!ready.TryRemove(target, out var unused)) continue;
-            costs.TryRemove(target.MetadataToken, out _);
-            unused.Dispose();
-        }
+        foreach (var entry in edits)
+            if (edits.TryRemove(entry.Key, out var unusedCopy)) unusedCopy.Dispose();
+        foreach (var entry in ready)
+            if (ready.TryRemove(entry.Key, out var unused)) unused.Dispose();
         stop.Dispose();
     }
 }
