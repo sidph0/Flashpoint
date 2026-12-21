@@ -46,7 +46,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar') { "$PSScriptRoot\$name.cs" }
+$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction') { "$PSScriptRoot\$name.cs" }
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -133,7 +133,82 @@ try {
         $utils.Write("$client\$monoMod", [WriterParameters]@{WriteSymbols=$true})
     } finally { $utils.Dispose() }
 
+    # Observe completed immediate requests only. Keep ReLogic's original graphics
+    # thread synchronization, error handling and reader selection.
+    $relogic = 'Libraries\ReLogic\1.0.0\ReLogic.dll'
+    if ((Get-FileHash "$steam\$relogic").Hash -ne 'D6B0DBD7F101729B3F2AF3EE23369CB115FC045459520562E2F49EC2C546F685') { throw 'Unexpected ReLogic build' }
+    $assets = [ModuleDefinition]::ReadModule("$steam\$relogic", [ReaderParameters]@{AssemblyResolver=$resolver})
+    try {
+        $request = One ($assets.GetType('ReLogic.Content.AssetRepository').Methods | Where-Object { $_.Name -eq 'Request' -and $_.Parameters.Count -eq 2 })
+        $waited = One ($request.Body.Instructions | Where-Object { $_.Operand -like '*System.Action::Invoke()' })
+        $il = $request.Body.GetILProcessor()
+        $next = $waited.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Requested)))))
+        $assets.Write("$client\$relogic")
+    } finally { $assets.Dispose() }
+
+    $detour = 'Libraries\monomod.runtimedetour\25.3.2\lib\net8.0\MonoMod.RuntimeDetour.dll'
+    if ((Get-FileHash "$steam\$detour").Hash -ne 'B6B2F83C9555727A5985B5B9B97D464AEA68CC9C71FB0F869E0482F2E3FDCE8A') { throw 'Unexpected RuntimeDetour build' }
+    $rt = [ModuleDefinition]::ReadModule("$steam\$detour", [ReaderParameters]@{ReadSymbols=$true; AssemblyResolver=$resolver})
+    try {
+        function BatchHook($name) { $rt.ImportReference((One ($helper.GetType('HookBatch').Methods | Where-Object Name -eq $name))) }
+        $modify = One ($rt.GetType('MonoMod.RuntimeDetour.HookGen.HookEndpointManager').Methods | Where-Object { $_.Name -eq 'Modify' -and !$_.HasGenericParameters })
+        $create = One ($modify.Body.Instructions | Where-Object { $_.Operand -like '*ILHook::.ctor(*' })
+        $create.OpCode = [OpCodes]::Call
+        $create.Operand = BatchHook Create
+        $state = $rt.GetType('MonoMod.RuntimeDetour.DetourManager/ManagedDetourState')
+        $add = One ($state.Methods | Where-Object Name -eq AddILHook)
+        $il = $add.Body.GetILProcessor()
+        $rebuild = (One ($add.Body.Instructions | Where-Object { $_.Operand.Name -eq 'PrepareEndOfChain' })).Next
+        $notify = (One ($add.Body.ExceptionHandlers | Where-Object HandlerType -eq Finally)).HandlerEnd
+        $return = $add.Body.Instructions[-1]
+        $il.InsertBefore($rebuild, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($rebuild, $il.Create([OpCodes]::Ldarg_1))
+        $il.InsertBefore($rebuild, $il.Create([OpCodes]::Call, (BatchHook Stage)))
+        $il.InsertBefore($rebuild, $il.Create([OpCodes]::Brfalse_S, $rebuild))
+        $il.InsertBefore($rebuild, $il.Create([OpCodes]::Leave, $return))
+        # Both entries retain their normal ownership and undo handles. Replay the
+        # first notification after the combined chain has compiled and the lock is released.
+        $previous = [VariableDefinition]::new($add.Parameters[0].ParameterType)
+        $add.Body.Variables.Add($previous)
+        $event = One ($add.Body.Instructions | Where-Object { $_.Operand.Name -eq 'InvokeILHookEvent' })
+        $next = $notify.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Call, (BatchHook TakeEvent)))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Castclass, $previous.VariableType))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Stloc, $previous))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $previous))
+        $normal = $il.Create([OpCodes]::Ldarg_0)
+        $il.InsertBefore($next, $il.Create([OpCodes]::Brfalse_S, $normal))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldsfld, $next.Operand))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldfld, $event.Previous.Previous.Operand))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $previous))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Call, $event.Operand))
+        $il.InsertBefore($next, $normal)
+        $rt.Write("$client\$detour", [WriterParameters]@{WriteSymbols=$true})
+    } finally { $rt.Dispose() }
+
     $manager = $engine.GetType('Terraria.ModLoader.Core.AssemblyManager')
+    $context = One ($manager.NestedTypes | Where-Object Name -eq ModLoadContext)
+    $ctor = One ($context.Methods | Where-Object Name -eq '.ctor')
+    $collectible = (One ($ctor.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyLoadContext::.ctor(*' })).Previous
+    $collectible.OpCode = [OpCodes]::Call
+    $collectible.Operand = Hook Collectible FixedPack
+    $loadAssembly = One ($context.Methods | Where-Object Name -eq LoadAssembly)
+    $streamLoad = One ($loadAssembly.Body.Instructions | Where-Object { $_.Operand.Name -eq 'LoadFromStream' })
+    $streamLoad.OpCode = [OpCodes]::Call
+    $streamLoad.Operand = Hook Load FixedPack
+    $loader = $engine.GetType('Terraria.ModLoader.ModLoader')
+    $run = One ($loader.Methods | Where-Object Name -eq Load)
+    $il = $run.Body.GetILProcessor()
+    $entry = $run.Body.Instructions[0]
+    $il.InsertBefore($entry, $il.Create([OpCodes]::Ldc_I4_0))
+    $il.InsertBefore($entry, $il.Create([OpCodes]::Call, (Hook RequireRestart FixedPack)))
+    $il.InsertBefore($entry, $il.Create([OpCodes]::Brfalse_S, $entry))
+    $il.InsertBefore($entry, $il.Create([OpCodes]::Ret))
     # Keep the original progress loop and per-mod cancellation checks. A worker
     # group only advances past dependencies that have already finished loading.
     $instantiate = One ($manager.Methods | Where-Object Name -eq InstantiateMods)
@@ -361,6 +436,13 @@ try {
     $invoke.OpCode = [OpCodes]::Call
     $invoke.Operand = Hook Callback LoadProfile
     $load = One ($content.Methods | Where-Object Name -eq Load)
+    $prepare = One ($content.NestedTypes.Methods | Where-Object Name -eq '<Load>b__45_0')
+    $prepared = One ($prepare.Body.Instructions | Where-Object { $_.Operand.Name -eq 'PrepareAssets' })
+    $il = $prepare.Body.GetILProcessor()
+    $il.InsertAfter($prepared, $il.Create([OpCodes]::Ldarg_1))
+    $il.InsertAfter($prepared.Next, $il.Create([OpCodes]::Call, (Hook Predict StartupCache)))
+    $il = $load.Body.GetILProcessor()
+    $il.InsertBefore($load.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook CheckLoaded FixedPack)))
     # The final ret is a leave target. Replace it so every successful load seals the cache.
     $ret = One ($load.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })
     $ret.OpCode = [OpCodes]::Call
@@ -403,6 +485,9 @@ try {
     Mark $splash $finish.Next 'Quick splash initialization complete'
 
     $unload = One ($manager.Methods | Where-Object Name -eq Unload)
+    $release = One ($unload.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyLoadContext::Unload()' })
+    $release.OpCode = [OpCodes]::Call
+    $release.Operand = Hook Unload FixedPack
     $limit = One ($unload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldc_I4_S' -and $_.Operand -eq 10 })
     $limit.OpCode = [OpCodes]::Ldsfld
     $limit.Operand = One ($manager.Fields | Where-Object Name -eq oldLoadContexts)
@@ -463,6 +548,16 @@ try {
         $il.InsertBefore($store, $il.Create([OpCodes]::Call, (Hook ($path.Replace('ModConfig','Config')) ServerProfiles)))
     }
     $net = $engine.GetType('Terraria.ModLoader.ModNet')
+    # Keep all server comparison code. Stop before showing an action that would
+    # enable/disable or download mods into a process that cannot reload them.
+    $sync = One ($net.Methods | Where-Object { $_.Name -eq 'SyncClientMods' -and $_.Parameters.Count -eq 2 })
+    $reload = One ($sync.Body.Instructions | Where-Object { $_.Operand.Name -eq 'NetReloadKeepAliveTimer' })
+    $il = $sync.Body.GetILProcessor()
+    $il.InsertBefore($reload, $il.Create([OpCodes]::Ldc_I4_1))
+    $il.InsertBefore($reload, $il.Create([OpCodes]::Call, (Hook RequireRestart FixedPack)))
+    $il.InsertBefore($reload, $il.Create([OpCodes]::Brfalse_S, $reload))
+    $il.InsertBefore($reload, $il.Create([OpCodes]::Ldc_I4_0))
+    $il.InsertBefore($reload, $il.Create([OpCodes]::Ret))
     $configLoad = One ($configs.Methods | Where-Object Name -eq Load)
     $first = $configLoad.Body.Instructions[0]
     $il = $configLoad.Body.GetILProcessor()
@@ -533,7 +628,7 @@ if ($Crossgen2) {
     $assemblies = @{}
     foreach ($dir in $runtime, "$client\Libraries", $client) {
         foreach ($file in (Get-ChildItem $dir -Filter *.dll -File -Recurse:($dir -eq "$client\Libraries"))) {
-            if ($file.FullName -match 'Native|BuildHost|\.resources\.dll$' -or $file.Name -eq 'Forge.dll') { continue }
+            if ($file.FullName.Substring($dir.Length) -match '\\Native\\|\\BuildHost|\.resources\.dll$' -or $file.Name -eq 'Forge.dll') { continue }
             if (!$assemblies.ContainsKey($file.Name)) { $assemblies[$file.Name] = $file.FullName }
         }
     }

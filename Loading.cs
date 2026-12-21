@@ -36,6 +36,7 @@ public static class Loading
         if (start == 0) {
             var files = new TmodFile[contexts.Count];
             for (int i = 0; i < files.Length; i++) files[i] = FileOf(contexts[i]);
+            FixedPack.Begin(files);
             StartupCache.Start(files);
         }
 

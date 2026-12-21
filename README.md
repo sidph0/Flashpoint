@@ -20,6 +20,13 @@ After saving a server profile, close the game and run `pwsh -NoProfile -File .\F
 
 Forge prepares type and constructor eligibility, Daybreak hook metadata and binary language tables. Run it again after updating the pack. Changes invalidate the affected mod and its dependency consumers. Normal launches also regenerate missing data as needed. Reloads still execute the mods' code and check the server's requirements.
 
+## Optional fixed pack
+
+Close the game and run `pwsh -NoProfile -File .\Forge.ps1 -Profile MyServer -Fixed`. The first build downloads the pinned Windows x64 Crossgen2 tool from NuGet into the private client folder. Alternatively supply `-Crossgen2 'D:\Tools\crossgen2.exe'`. Only prepare mods you trust.
+
+Launch with `Flashpoint.bat -profile MyServer -fixed`. This loads the prepared mod images in non-collectible contexts. The original mods remain installed and the server still validates them. Restart instead of reloading; use normal mode without `-fixed` to sync a changed server. After updating mods or rebuilding Flashpoint, run Forge with `-Fixed` again. The images under `Client/FixedPacks` are local executable files. Do not share them or use someone else's cache.
+
+Both modes learn successful immediate texture requests during loading. The next load of the same ordered pack can request those textures asynchronously, subject to a 96 MiB budget. Removing `Client/StartupCache` resets the predictions. Flashpoint batches only verified consecutive IL hook pairs; other mod versions use the original registration path.
 ## Optional engine precompilation
 
 Use `pwsh -NoProfile -File .\Build.ps1 -Crossgen2 'D:\Tools\crossgen2.exe'` with the Windows x64 Microsoft.NETCore.App.Crossgen2.win-x64 8.0.0 tool. This experimental build precompiles the patched engine, Flashpoint helper, FNA, ReLogic and MonoMod.Utils, not reloadable mod assemblies. Run the normal build again to return to managed images. Run Forge after rebuilding the client.

@@ -19,6 +19,15 @@ public sealed class StartupCache
     private readonly Dictionary<TmodFile, int> ids = new();
     private readonly ConcurrentDictionary<long, ArraySegment<byte>> images = new();
     private int bytes, hits, indexes, dirty;
+    internal readonly AssetPrediction Prediction;
+    public static void Predict(Terraria.ModLoader.Mod mod)
+    {
+        var cache = Current;
+        if (cache?.Prediction == null || Terraria.Main.dedServ) return;
+        if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(mod.Code) is not { } context || context == System.Runtime.Loader.AssemblyLoadContext.Default) return;
+        var file = Loading.FileOf(context);
+        cache.Prediction.Prepare(mod, file, cache.ids[file]);
+    }
     public int TextureHits => hits;
     public int IndexHits => indexes;
 
@@ -40,7 +49,10 @@ public sealed class StartupCache
             hash.AppendData(file.Hash);
         }
         key = hash.GetHashAndReset();
-        if (!offline) ReadImages();
+        if (!offline) {
+            ReadImages();
+            Prediction = new AssetPrediction(this);
+        }
     }
 
     internal byte[] Read(string name, int max, byte[] artifactKey = null)
@@ -157,6 +169,8 @@ public sealed class StartupCache
         var cache = Current;
         Reset();
         if (cache == null) return;
+        cache.Prediction?.Finish(cache, cache.ids);
+        FastLoad.Mark($"MonoMod IL batches: {HookBatch.Count}");
         if (cache.dirty != 0) {
             using var data = new MemoryStream(cache.bytes);
             using var writer = new BinaryWriter(data);

@@ -111,7 +111,7 @@ public static class Forge
 
     // Offline builds are explicit: only local archives with the requested names,
     // normal origin and integrity checks, and no developer hot-reload overrides.
-    public static void Build(string folder, string enabled)
+    public static void Build(string folder, string enabled, string profile, string compiler)
     {
         var names = System.Text.Json.JsonSerializer.Deserialize<string[]>(File.ReadAllText(enabled));
         var files = new Dictionary<string, TmodFile>(StringComparer.OrdinalIgnoreCase);
@@ -179,6 +179,7 @@ public static class Forge
             contextType.GetMethod("LoadAssemblies").CreateDelegate<Action>(context)();
         }
         foreach (var ctx in contexts.Values) Prepare(ctx);
+        if (compiler != null) FixedPack.Prepare(profile, compiler, files);
         Console.WriteLine($"Forge: {built} rebuilt, {reused} unchanged, {tables} language tables compiled");
     }
 }

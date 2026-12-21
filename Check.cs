@@ -14,6 +14,8 @@ using Terraria.ModLoader.Config;
 using System.Collections;
 using System.Collections.Concurrent;
 using ReLogic.Content;
+using MonoMod.RuntimeDetour;
+using MonoMod.Cil;
 using Terraria.Localization;
 using System.Text;
 using log4net;
@@ -309,6 +311,49 @@ static class Check
         if (mod.ModIcon != null) throw new Exception("Unloaded mod requested graphics before autoload");
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int BatchTarget() => 7;
+
+    static void CheckHookBatch()
+    {
+        var target = typeof(Check).GetMethod(nameof(BatchTarget), BindingFlags.NonPublic | BindingFlags.Static);
+        int edits = 0;
+        void Add(ILContext context) {
+            edits++;
+            var cursor = new ILCursor(context);
+            cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_2);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Add);
+        }
+        void Multiply(ILContext context) {
+            var cursor = new ILCursor(context);
+            cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4_3);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Mul);
+        }
+        using var first = new ILHook(target, Add, false);
+        using var second = new ILHook(target, Multiply, false);
+        var events = new List<MethodInfo>();
+        void Applied(ILHookInfo info) => events.Add(info.ManipulatorMethod);
+        DetourManager.ILHookApplied += Applied;
+        try { HookBatch.ApplyPair(first, second); }
+        finally { DetourManager.ILHookApplied -= Applied; }
+        if (BatchTarget() != 27 || edits != 1 || !events.SequenceEqual(new[] { first.Manipulator.Method, second.Manipulator.Method }))
+            throw new Exception("Batched hook order, compilation count or notifications changed");
+        first.Undo();
+        if (BatchTarget() != 21) throw new Exception("Independent hook undo failed");
+        second.Undo();
+        using var bad = new ILHook(target, _ => throw new InvalidDataException("failed edit"), false);
+        try {
+            HookBatch.ApplyPair(first, bad);
+            throw new Exception("Failed batch did not propagate the error");
+        }
+        catch (InvalidDataException) { }
+        if (first.IsApplied || bad.IsApplied || BatchTarget() != 7) throw new Exception("Failed batch left a detour");
+        if (!FixedPack.Collectible() || FixedPack.RequireRestart(false)) throw new Exception("Normal reload blocked");
+        Console.WriteLine("Verified combined IL generation, notifications, independent undo and rollback");
+    }
+
     static void CheckTransfers()
     {
         AssetRepository.SetMainThread();
@@ -516,6 +561,7 @@ static class Check
             CheckRegistration();
             CheckArchive();
             CheckDaybreak();
+            CheckHookBatch();
             CheckTransfers();
             CheckStartupWork();
             await CheckPlans(log);

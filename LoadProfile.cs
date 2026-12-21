@@ -14,6 +14,7 @@ public static class LoadProfile
     private static readonly string Trace = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "registration.local.log");
     private static bool first = true;
 
+    internal static bool InCallback => phases != null;
     public static long Begin() => Stopwatch.GetTimestamp();
 
     public static void End(long start, string label)
@@ -50,7 +51,10 @@ public static class LoadProfile
         phases = measurements;
         AssetRepository.OnBlockingLoadCompleted += Blocked;
         var start = Begin();
-        try { load(mod); }
+        try {
+            try { load(mod); }
+            finally { HookBatch.Flush(); }
+        }
         finally {
             AssetRepository.OnBlockingLoadCompleted -= Blocked;
             phases = null;
