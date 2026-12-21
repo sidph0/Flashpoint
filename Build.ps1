@@ -74,6 +74,44 @@ try {
     if ($getMethods.Previous.Operand -ne 60) { throw 'Unexpected binding flags' }
     $getMethods.Previous.Operand = [sbyte](60 -bor [int][Reflection.BindingFlags]::DeclaredOnly)
 
+    # Use Terraria's quick splash. DrawSplash still waits for assets, music, art and engine JIT.
+    $main = $engine.GetType('Terraria.Main')
+    $splash = One ($main.Methods | Where-Object Name -eq DrawSplash)
+    $quick = One ($main.Fields | Where-Object Name -eq quickSplash)
+    $il = $splash.Body.GetILProcessor()
+    $first = $splash.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldc_I4_1))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Stfld, $quick))
+
+    $mod = $engine.GetType('Terraria.ModLoader.Mod')
+    $configTypes = One ($mod.Methods | Where-Object Name -eq AutoloadConfig)
+    $discover = One ($configTypes.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
+    $discover.Operand = Hook ConfigTypes
+    # Retain the engine's interface enumeration, including multiple IAutoload<T> implementations.
+    $dispatch = One ($mod.Methods | Where-Object Name -eq TryAutoload)
+    $begin = One ($dispatch.Body.Instructions | Where-Object { $_.Operand -like '*Mod::_autoloadInvoker' })
+    $end = One ($dispatch.Body.Instructions | Where-Object { $_.Operand -like '*MethodBase::Invoke*' })
+    if ($end.Next.OpCode.Code -ne 'Pop') { throw 'Unexpected autoload call layout' }
+    $begin.OpCode = [OpCodes]::Ldloc_1
+    $begin.Operand = $null
+    $begin.Next.OpCode = [OpCodes]::Ldarg_0
+    $begin.Next.Next.OpCode = [OpCodes]::Ldarg_1
+    $begin.Next.Next.Operand = $null
+    $end.OpCode = [OpCodes]::Call
+    $end.Operand = Hook Register
+    $end.Next.OpCode = [OpCodes]::Nop
+    for ($op = $begin.Next.Next.Next; $op -ne $end; $op = $op.Next) {
+        $op.OpCode = [OpCodes]::Nop
+        $op.Operand = $null
+    }
+    $systems = $engine.GetType('Terraria.ModLoader.SystemLoader')
+    foreach ($caller in 'EnsureResizeArraysAttributeStaticCtorsRun','ResizeArrays') {
+        $method = One ($systems.Methods | Where-Object Name -eq $caller)
+        $query = One ($method.Body.Instructions | Where-Object { $_.Operand -like '*SystemLoader::TypesWithResizeArraysAttribute*' })
+        $query.Operand = Hook ResizeTypes
+    }
+
     $content = $engine.GetType('Terraria.ModLoader.ModContent')
     $callback = One ($content.Methods | Where-Object Name -eq LoadModContent)
     $invoke = One ($callback.Body.Instructions | Where-Object { $_.Operand -like '*System.Action*<Terraria.ModLoader.Mod>::Invoke*' })
@@ -101,6 +139,10 @@ try {
     $collect.Operand = Hook EngineMethods
     Mark $force $force.Body.Instructions[0] 'Base engine preload started'
     Mark $force $force.Body.Instructions[-1] 'Base engine preload complete'
+    $ready = One ($splash.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stsfld' -and $_.Operand.Name -eq '_isAsyncLoadComplete' })
+    # Time the transition once, not each frame in the fade-out.
+    $finish = One ($splash.Body.Instructions | Where-Object { $_.Operand -like '*Main::PostContentLoadInitialize*' -and $_.Offset -lt $ready.Offset + 256 })
+    Mark $splash $finish.Next 'Quick splash initialization complete'
 
     $unload = One ($manager.Methods | Where-Object Name -eq Unload)
     $limit = One ($unload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldc_I4_S' -and $_.Operand -eq 10 })

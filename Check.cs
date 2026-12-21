@@ -57,6 +57,44 @@ static class Check
         Console.WriteLine($"Engine preload: {expected.Count} distinct fixture methods, complete");
     }
 
+    sealed class First : IAutoloader
+    {
+        public static void Autoload(Mod mod, Type type) => calls.Add((mod, type, typeof(First)));
+    }
+    sealed class Second : IAutoloader
+    {
+        public static void Autoload(Mod mod, Type type) => calls.Add((mod, type, typeof(Second)));
+    }
+    [ReinitializeDuringResizeArrays]
+    sealed class Both : IAutoload<First>, IAutoload<Second> { }
+    static readonly List<(Mod, Type, Type)> calls = new();
+
+    static void CheckRegistration()
+    {
+        var mod = new TestMod();
+        var expected = typeof(Both).GetInterfaces().Select(i => (mod: (Mod)mod, typeof(Both), i.GenericTypeArguments[0])).ToArray();
+        mod.TryAutoload(typeof(Both));
+        mod.TryAutoload(typeof(Check));
+        mod.TryAutoload(typeof(Both));
+        if (!calls.SequenceEqual(expected.Concat(expected))) throw new Exception("Autoload order or arguments changed");
+        var engine = typeof(Mod).Assembly;
+        var types = AssemblyManager.GetLoadableTypes(engine);
+        Type[] SortedConfigs(IEnumerable<Type> input) => input.OrderBy(t => t.FullName)
+            .Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(ModConfig))).ToArray();
+        long start = Stopwatch.GetTimestamp();
+        var all = SortedConfigs(types);
+        double stock = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        start = Stopwatch.GetTimestamp();
+        var configs = SortedConfigs(FastLoad.ConfigTypes(engine));
+        double filtered = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        if (!all.SequenceEqual(configs) || !FastLoad.ConfigTypes(typeof(Check).Assembly).SequenceEqual(new[] { typeof(TestConfig) }))
+            throw new Exception("Config registration order changed");
+        foreach (int pass in new[] { 1, 2 })
+            if (!FastLoad.ResizeTypes(typeof(Check).Assembly).SequenceEqual(new[] { typeof(Both) }))
+                throw new Exception($"Resize targets changed on pass {pass}");
+        Console.WriteLine($"Config discovery ({types.Length} engine types): sort all {stock:F2} ms, filter first {filtered:F2} ms");
+    }
+
     static async Task CheckPlans(MemoryAppender log)
     {
         var run = Assembly.Load("FastLoad").GetType("FastLoad").GetMethod("Prepare")
@@ -229,6 +267,7 @@ static class Check
         if (flashpoint) CheckProfile(args[1] == "cold");
         if (flashpoint && args[1] == "cached") {
             CheckEnginePreload();
+            CheckRegistration();
             await CheckPlans(log);
         }
     }

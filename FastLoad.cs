@@ -10,6 +10,8 @@ using System.Threading;
 using System.Threading.Tasks;
 using log4net;
 using Terraria.ModLoader;
+using Terraria.ModLoader.Config;
+using Terraria.ModLoader.Core;
 
 public static class FastLoad
 {
@@ -35,6 +37,32 @@ public static class FastLoad
         if (elapsed.TotalMilliseconds >= 100)
             Log.Info($"{mod.Name}: content callback {elapsed.TotalMilliseconds:F0} ms");
     }
+
+    // Keep tML's original sort and constructor logic, but only sort actual configs.
+    public static IEnumerable<Type> ConfigTypes(Assembly assembly) =>
+        AssemblyManager.GetLoadableTypes(assembly).Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(ModConfig)));
+
+    // The same autoloader handles thousands of types. Weak keys let a mod-defined
+    // implementation and its delegate disappear when the load context unloads.
+    private static readonly ConditionalWeakTable<Type, Action<Mod, Type>> Invokers = new();
+    private static readonly MethodInfo Invoke = typeof(Mod).GetMethod("AutoloadInvoker", BindingFlags.NonPublic | BindingFlags.Static);
+
+    public static void Register(Type contract, Mod mod, Type type)
+    {
+        if (!Invokers.TryGetValue(contract, out var action))
+            action = Invokers.GetValue(contract, static key => Invoke.MakeGenericMethod(key.GetGenericArguments())
+                .CreateDelegate<Action<Mod, Type>>());
+        try { action(mod, type); }
+        catch (Exception ex) { throw new TargetInvocationException(ex); } // Match MethodInfo.Invoke.
+    }
+
+    private static readonly ConditionalWeakTable<Assembly, Type[]> ResizeTargets = new();
+    private static readonly Func<Assembly, IEnumerable<Type>> FindResizeTargets = typeof(SystemLoader)
+        .GetMethod("TypesWithResizeArraysAttribute", BindingFlags.NonPublic | BindingFlags.Static)
+        .CreateDelegate<Func<Assembly, IEnumerable<Type>>>();
+
+    public static IEnumerable<Type> ResizeTypes(Assembly assembly) =>
+        ResizeTargets.GetValue(assembly, static a => FindResizeTargets(a).ToArray());
 
     // Reflection returns inherited methods once per derived type. Keep closed generic
     // instantiations and overrides distinct, but only prepare each handle once.
