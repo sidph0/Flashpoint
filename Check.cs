@@ -108,6 +108,53 @@ static class Check
         Console.WriteLine($"Config discovery ({types.Length} engine types): sort all {stock:F2} ms, filter first {filtered:F2} ms");
     }
 
+    [AttributeUsage(AttributeTargets.Method, Inherited = false)]
+    class HookAttribute : Attribute { }
+    sealed class ChildHookAttribute : HookAttribute { }
+    class BaseHooks
+    {
+        [Hook] public virtual void Hidden() { }
+        [Hook] public void Visible() { }
+        [Hook] private void Private() { }
+        [Hook] public static void Static() { }
+    }
+    class DerivedHooks : BaseHooks
+    {
+        public override void Hidden() { }
+        [ChildHook] private void Own() { }
+        [ChildHook] private static void OwnStatic() { }
+    }
+
+    static void CheckDaybreak()
+    {
+        var type = typeof(HookLoading).GetNestedType("HookIndex", BindingFlags.NonPublic);
+        var index = Activator.CreateInstance(type, BindingFlags.Instance | BindingFlags.NonPublic, null, new object[] { typeof(HookAttribute) }, null);
+        var scan = type.GetMethod("Get", BindingFlags.Instance | BindingFlags.NonPublic)
+            .CreateDelegate<Func<Type, BindingFlags, MethodInfo[]>>(index);
+        foreach (var target in new[] { typeof(Ordinary), typeof(BaseHooks), typeof(DerivedHooks) }) {
+            foreach (var kind in new[] { BindingFlags.Instance, BindingFlags.Static }) {
+                var flags = kind | BindingFlags.Public | BindingFlags.NonPublic;
+                var stock = target.GetMethods(flags).Where(m => m.GetCustomAttributes<HookAttribute>(false).Any()).ToArray();
+                if (!scan(target, flags).SequenceEqual(stock) || !scan(target, flags).SequenceEqual(stock))
+                    throw new Exception("Hook order, visibility or inheritance changed");
+            }
+        }
+    }
+
+    static int OperandSample(int value) => Math.Abs(value) + Math.Abs(value - 1);
+
+    static void CheckEmitter()
+    {
+        using var dmd = new MonoMod.Utils.DynamicMethodDefinition(typeof(Check).GetMethod(nameof(OperandSample), BindingFlags.Static | BindingFlags.NonPublic));
+        var calls = dmd.Definition.Body.Instructions.Where(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Call).ToArray();
+        calls[1].Operand = calls[0].Operand;
+        var original = dmd.Generate().CreateDelegate<Func<int, int>>();
+        if (original(-3) != 7) throw new Exception("Repeated call operands resolved incorrectly");
+        calls[1].Operand = dmd.Definition.Module.ImportReference(typeof(Math).GetMethod(nameof(Math.Sign), new[] { typeof(int) }));
+        var changed = dmd.Generate().CreateDelegate<Func<int, int>>();
+        if (changed(-3) != 2 || original(-3) != 7) throw new Exception("Stale method after re-emitting a changed hook");
+    }
+
     static void CheckTransfers()
     {
         AssetRepository.SetMainThread();
@@ -307,10 +354,12 @@ static class Check
         }
         catch (OperationCanceledException) { }
 
+        CheckEmitter();
         if (flashpoint) CheckProfile(args[1] == "cold");
         if (flashpoint && args[1] == "cached") {
             CheckEnginePreload();
             CheckRegistration();
+            CheckDaybreak();
             CheckTransfers();
             await CheckPlans(log);
         }

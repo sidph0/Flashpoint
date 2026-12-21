@@ -29,7 +29,12 @@ function Compile($name, $target, $out, $refs, $extra = @()) {
 
 $refs = foreach ($lib in 'System.Private.CoreLib','System.Runtime','System.Threading.Tasks.Parallel','System.Threading','System.Console','System.Linq','System.Collections','System.Runtime.Loader','mscorlib','netstandard') { "$runtime\$lib.dll" }
 $refs += $original, $log, "$runtime\System.Security.Cryptography.dll", "$runtime\System.Text.Json.dll", "$steam\Libraries\FNA\1.0.0\FNA.dll", "$steam\Libraries\ReLogic\1.0.0\ReLogic.dll"
-$refs += "$runtime\System.Collections.Concurrent.dll"
+$refs += "$runtime\System.Collections.Concurrent.dll", "$runtime\System.Linq.Expressions.dll"
+$monoMod = 'Libraries\monomod.utils\25.0.10\lib\net8.0\MonoMod.Utils.dll'
+if ((Get-FileHash "$steam\$monoMod").Hash -ne 'CDD4A988BE5ADF4603099458069158EB7D08C93880FF2E1A471908F73AECC2BC') {
+    throw 'Unexpected MonoMod.Utils release.'
+}
+$refs += $cecil, "$steam\$monoMod", "$steam\Libraries\monomod.runtimedetour\25.3.2\lib\net8.0\MonoMod.RuntimeDetour.dll", "$steam\Libraries\monomod.core\1.3.2\lib\net8.0\MonoMod.Core.dll"
 if ($client -eq $steam -or ((Test-Path $client -PathType Container) -and (Get-Item $client).LinkType)) {
     throw 'Client must be a separate local folder, not the Steam installation or a link.'
 }
@@ -39,7 +44,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs")
+Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs", "$PSScriptRoot\HookLoading.cs")
 
 # Keep tML's assembly identity, mod filters, validation, order and exception handling.
 $resolver = [DefaultAssemblyResolver]::new()
@@ -59,6 +64,21 @@ function Mark($method, $before, $label) {
     $il.InsertBefore($before, $il.Create([OpCodes]::Call, (Hook Mark)))
 }
 try {
+    # Resolve repeated operands once within each dynamic method, never across emits.
+    $utils = [ModuleDefinition]::ReadModule("$steam\$monoMod", [ReaderParameters]@{ReadSymbols=$true; AssemblyResolver=$resolver})
+    try {
+        $generate = One ($utils.GetType('MonoMod.Utils._DMDEmit').Methods | Where-Object Name -eq Generate)
+        $resolve = One ($generate.Body.Instructions | Where-Object { $_.Operand -like '*ReflectionHelper::ResolveReflection(Mono.Cecil.MemberReference)' })
+        $cached = $utils.ImportReference((One ($helper.GetType('OperandCache').Methods | Where-Object Name -eq ResolveOperand)))
+        $local = [VariableDefinition]::new($cached.Parameters[1].ParameterType.ElementType)
+        $generate.Body.Variables.Add($local)
+        $generate.Body.InitLocals = $true
+        $il = $generate.Body.GetILProcessor()
+        $il.InsertBefore($resolve, $il.Create([OpCodes]::Ldloca_S, $local))
+        $resolve.Operand = $cached
+        $utils.Write("$client\$monoMod", [WriterParameters]@{WriteSymbols=$true})
+    } finally { $utils.Dispose() }
+
     $manager = $engine.GetType('Terraria.ModLoader.Core.AssemblyManager')
     # Shared base classes and interfaces occur thousands of times in large mods.
     # Only memoize normal returns; tML still handles all missing references and errors.
@@ -158,6 +178,11 @@ try {
     $invoke.OpCode = [OpCodes]::Call
     $invoke.Operand = Hook LoadContent
     $load = One ($content.Methods | Where-Object Name -eq Load)
+    # Install before content registration, dispose after all mod unload callbacks.
+    foreach ($phase in @{Install=$load; Uninstall=(One ($content.Methods | Where-Object Name -eq Unload))}.GetEnumerator()) {
+        $il = $phase.Value.Body.GetILProcessor()
+        $il.InsertBefore($phase.Value.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook $phase.Key HookLoading)))
+    }
     $wait = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*TaskAwaiter::GetResult()*' })
     Mark $load $wait.Previous 'Content registration complete; waiting for JIT'
     Mark $load $wait.Next 'JIT wait complete'
@@ -249,7 +274,7 @@ $deps | ConvertTo-Json -Depth 30 | Set-Content "$client\tModLoader.deps.json" -E
 $scratch = [IO.Directory]::CreateTempSubdirectory('FastLoad-').FullName
 $check = Join-Path $scratch Check.dll
 try {
-    Compile Check exe $check ($refs + $cecil + "$client\FastLoad.dll")
+    Compile Check exe $check ($refs + "$client\FastLoad.dll")
     $fixture = @()
     if ($TestMod) {
         # TmodFile.Open can upgrade legacy files. Only open a disposable copy.
