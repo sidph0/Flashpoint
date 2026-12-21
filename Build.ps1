@@ -44,7 +44,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs", "$PSScriptRoot\HookLoading.cs")
+Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs", "$PSScriptRoot\HookLoading.cs", "$PSScriptRoot\Loading.cs")
 
 # Keep tML's assembly identity, mod filters, validation, order and exception handling.
 $resolver = [DefaultAssemblyResolver]::new()
@@ -76,10 +76,74 @@ try {
         $il = $generate.Body.GetILProcessor()
         $il.InsertBefore($resolve, $il.Create([OpCodes]::Ldloca_S, $local))
         $resolve.Operand = $cached
+        # A clone has one source module and one pair of generic argument lists.
+        # Cache CLR members in its own closure, not mutable Cecil references.
+        $clone = One ($utils.GetType('MonoMod.Utils.DynamicMethodDefinition').NestedTypes.Methods | Where-Object Name -like '*g__ResolveTokenAs*')
+        $il = $clone.Body.GetILProcessor()
+        foreach ($kind in 'Field','Method','Type') {
+            $lookup = One ($clone.Body.Instructions | Where-Object { $_.Operand -like "*System.Reflection.Module::Resolve$kind(*" })
+            $replacement = $utils.ImportReference((One ($helper.GetType('OperandCache').Methods | Where-Object Name -eq "Resolve$kind")))
+            $map = [FieldDefinition]::new("resolved$kind", [Mono.Cecil.FieldAttributes]::Private, $replacement.Parameters[4].ParameterType.ElementType)
+            $clone.DeclaringType.Fields.Add($map)
+            $il.InsertBefore($lookup, $il.Create([OpCodes]::Ldarg_0))
+            $il.InsertBefore($lookup, $il.Create([OpCodes]::Ldflda, $map))
+            $lookup.OpCode = [OpCodes]::Call
+            $lookup.Operand = $replacement
+        }
         $utils.Write("$client\$monoMod", [WriterParameters]@{WriteSymbols=$true})
     } finally { $utils.Dispose() }
 
     $manager = $engine.GetType('Terraria.ModLoader.Core.AssemblyManager')
+    # Keep the original progress loop and per-mod cancellation checks. A worker
+    # group only advances past dependencies that have already finished loading.
+    $instantiate = One ($manager.Methods | Where-Object Name -eq InstantiateMods)
+    $read = One ($instantiate.Body.Instructions | Where-Object { $_.Operand -like '*ModLoadContext::LoadAssemblies()' })
+    $il = $instantiate.Body.GetILProcessor()
+    if ($read.Previous.Operand.Index -ne 9 -or $instantiate.Body.Variables[8].VariableType.FullName -ne 'System.Int32') {
+        throw 'Unexpected assembly load loop'
+    }
+    $read.Previous.OpCode = [OpCodes]::Ldloc_1
+    $read.Previous.Operand = $null
+    $il.InsertBefore($read, $il.Create([OpCodes]::Ldloc_S, $instantiate.Body.Variables[8]))
+    $il.InsertBefore($read, $il.Create([OpCodes]::Ldarg_1))
+    $read.OpCode = [OpCodes]::Call
+    $read.Operand = Hook PrepareGroup Loading
+
+    $archive = $engine.GetType('Terraria.ModLoader.Core.TmodFile')
+    $readTable = One ($archive.Methods | Where-Object Name -eq Read)
+    $table = One ($readTable.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stfld' -and $_.Operand.Name -eq 'fileTable' })
+    $il = $readTable.Body.GetILProcessor()
+    $first = $table.Next
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldfld, (One ($archive.Fields | Where-Object Name -eq files))))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldfld, $table.Operand))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook ReserveIndex Loading)))
+    $getBytes = One ($archive.Methods | Where-Object { $_.Name -eq 'GetBytes' -and $_.Parameters[0].ParameterType.Name -eq 'FileEntry' })
+    $decode = One ($getBytes.Body.Instructions | Where-Object { $_.Operand -like '*BinaryIO::ReadBytes*' })
+    $decode.Operand = Hook ReadEntry Loading
+    $openArchive = Hook OpenArchive Loading
+    $handle = [FieldDefinition]::new('assetHandle', [Mono.Cecil.FieldAttributes]::Private, $openArchive.Parameters[1].ParameterType.ElementType)
+    $archive.Fields.Add($handle)
+    foreach ($method in ($archive.Methods | Where-Object Name -in 'Read','Reopen')) {
+        $openFile = One ($method.Body.Instructions | Where-Object { $_.Operand -like '*System.IO.File::OpenRead*' })
+        $il = $method.Body.GetILProcessor()
+        $il.InsertBefore($openFile, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($openFile, $il.Create([OpCodes]::Ldflda, $handle))
+        $openFile.Operand = $openArchive
+    }
+    $stream = One ($archive.Methods | Where-Object { $_.Name -eq 'GetStream' -and $_.Parameters[0].ParameterType.Name -eq 'FileEntry' })
+    $open = One ($stream.Body.Instructions | Where-Object { $_.Operand -like '*System.IO.File::OpenRead*' })
+    $open.Previous.Operand = $handle
+    $open.Operand = Hook OpenAsset Loading
+
+    $locale = $engine.GetType('Terraria.ModLoader.LocalizationLoader')
+    foreach ($method in ($locale.Methods | Where-Object Name -in 'Autoload','LoadModTranslations')) {
+        $parse = One ($method.Body.Instructions | Where-Object { $_.Operand -like '*::LoadTranslations(Terraria.ModLoader.Core.TmodFile,*' })
+        $il = $method.Body.GetILProcessor()
+        $il.InsertBefore($parse, $il.Create([OpCodes]::Ldsfld, (One ($locale.Fields | Where-Object Name -eq changedFiles))))
+        $parse.Operand = Hook Translate Loading
+    }
     # Shared base classes and interfaces occur thousands of times in large mods.
     # Only memoize normal returns; tML still handles all missing references and errors.
     $validate = One ($manager.Methods | Where-Object Name -eq IsLoadable)
@@ -109,11 +173,16 @@ try {
     $materialize.Operand = $null
     $schedule.Operand = Hook Prepare
 
-    # The downstream filter already rejects inherited methods. Keep property filtering unchanged.
     $select = One ($manager.NestedTypes.Methods | Where-Object Name -eq '<JITAssembliesAsync>b__1')
-    $getMethods = One ($select.Body.Instructions | Where-Object { $_.Operand -like '*System.Type::GetMethods(System.Reflection.BindingFlags)' })
-    if ($getMethods.Previous.Operand -ne 60) { throw 'Unexpected binding flags' }
-    $getMethods.Previous.Operand = [sbyte](60 -bor [int][Reflection.BindingFlags]::DeclaredOnly)
+    $select.Body = [Mono.Cecil.Cil.MethodBody]::new($select)
+    $select.DebugInformation.SequencePoints.Clear()
+    $select.DebugInformation.Scope = $null
+    $il = $select.Body.GetILProcessor()
+    $il.Emit([OpCodes]::Ldarg_1)
+    $il.Emit([OpCodes]::Ldarg_0)
+    $il.Emit([OpCodes]::Ldfld, (One ($select.DeclaringType.Fields | Where-Object Name -eq filter)))
+    $il.Emit([OpCodes]::Call, (Hook SelectMethods))
+    $il.Emit([OpCodes]::Ret)
 
     # Use Terraria's quick splash. DrawSplash still waits for assets, music, art and engine JIT.
     $main = $engine.GetType('Terraria.Main')
@@ -132,13 +201,18 @@ try {
 
     $mod = $engine.GetType('Terraria.ModLoader.Mod')
     $autoload = One ($mod.Methods | Where-Object Name -eq Autoload)
-    $candidate = One ($autoload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldftn' -and $_.Operand.Name -eq '<Autoload>b__140_0' })
-    $candidate.Previous.OpCode = [OpCodes]::Ldnull
-    $candidate.Previous.Operand = $null
-    $candidate.Operand = Hook HasAutoloader
+    $types = One ($autoload.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
+    $types.Operand = Hook ContentTypes Loading
+    $filter = One ($autoload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldftn' -and $_.Operand.Name -eq '<Autoload>b__140_0' })
+    $afterFilter = $filter.Next.Next.Next.Next.Next
+    if ($afterFilter.Previous.Operand.Name -ne 'Where') { throw 'Unexpected content filter' }
+    for ($op = $types.Next; $op -ne $afterFilter; $op = $op.Next) {
+        $op.OpCode = [OpCodes]::Nop
+        $op.Operand = $null
+    }
     $configTypes = One ($mod.Methods | Where-Object Name -eq AutoloadConfig)
     $discover = One ($configTypes.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
-    $discover.Operand = Hook ConfigTypes
+    $discover.Operand = Hook ConfigTypes Loading
     # Retain the engine's interface enumeration, including multiple IAutoload<T> implementations.
     $dispatch = One ($mod.Methods | Where-Object Name -eq TryAutoload)
     $begin = One ($dispatch.Body.Instructions | Where-Object { $_.Operand -like '*Mod::_autoloadInvoker' })
@@ -214,10 +288,16 @@ try {
     $limit.OpCode = [OpCodes]::Ldsfld
     $limit.Operand = One ($manager.Fields | Where-Object Name -eq oldLoadContexts)
     $il = $unload.Body.GetILProcessor()
+    $il.InsertBefore($unload.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook Clear Loading)))
     $il.InsertAfter($limit, $il.Create([OpCodes]::Call, (Hook CollectionLimit)))
 
-    # Redirect only mod settings and enabled.json. Keep world/player paths unchanged.
     $organizer = $engine.GetType('Terraria.ModLoader.Core.ModOrganizer')
+    $find = One ($organizer.Methods | Where-Object Name -eq FindAllMods)
+    foreach ($files in ($find.Body.Instructions | Where-Object { $_.Operand -like '*Directory::GetFiles*' })) {
+        if ($files.Next.Operand.Name -ne 'ReadModFiles') { throw 'Unexpected discovery consumer' }
+        $files.Operand = Hook Discover Loading
+    }
+    # Redirect only mod settings and enabled.json. Keep world/player paths unchanged.
     foreach ($method in ($organizer.Methods | Where-Object Name -in 'LoadEnabledMods','SaveEnabledMods')) {
         $filename = One ($method.Body.Instructions | Where-Object { $_.Operand -eq 'enabled.json' })
         $il = $method.Body.GetILProcessor()

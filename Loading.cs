@@ -1,0 +1,142 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+using Terraria.Localization;
+using Terraria.ModLoader;
+using Terraria.ModLoader.Core;
+using Terraria.ModLoader.Config;
+using Translations = System.Collections.Generic.List<(string Key, string Value)>;
+
+public static class Loading
+{
+    // tML's nested ModLoadContext is private. Keep its resolver, byte ownership,
+    // validation and exception annotations intact; only schedule independent work.
+    private static readonly Type Context = typeof(AssemblyManager).GetNestedType("ModLoadContext", BindingFlags.NonPublic);
+    private static readonly FieldInfo Dependencies = Context.GetField("dependencies");
+    private static readonly FieldInfo MainAssembly = Context.GetField("assembly");
+    private static readonly MethodInfo Load = Context.GetMethod("LoadAssemblies");
+
+    public static void PrepareGroup(IReadOnlyList<AssemblyLoadContext> contexts, int next, CancellationToken token)
+    {
+        int start = next - 1; // SetCurrentMod already advanced the progress counter.
+        if (MainAssembly.GetValue(contexts[start]) != null) return;
+
+        // Let tML initialize its process-wide redirects before any concurrent loads.
+        // Do not reorder a forward reference, or run the debugger's dump path concurrently.
+        int end = next;
+        if (start > 0 && Ready(contexts[start]) && !Debugger.IsAttached && !Terraria.Program.LaunchParameters.ContainsKey("-dumpasm")) {
+            int limit = Math.Min(contexts.Count, start + Math.Min(4, Environment.ProcessorCount));
+            while (end < limit && Ready(contexts[end])) end++;
+        }
+        void Prepare(int index)
+        {
+            var context = contexts[index];
+            Load.CreateDelegate<Action>(context)();
+            var assembly = (Assembly)MainAssembly.GetValue(context);
+            Metadata.GetValue(assembly, static a => new Candidates(a));
+        }
+        if (end == next) Prepare(start);
+        else Parallel.For(start, end, new ParallelOptions { CancellationToken = token }, Prepare);
+    }
+
+    private static bool Ready(AssemblyLoadContext context)
+    {
+        foreach (var dep in (IEnumerable<AssemblyLoadContext>)Dependencies.GetValue(context))
+            if (MainAssembly.GetValue(dep) == null) return false;
+        return true;
+    }
+
+    // Pure type inspection only. Attribute constructors, user code, stable sorting
+    // and the actual registrations still run in the original tML sequence.
+    private sealed class Candidates
+    {
+        public readonly List<Type> Content = new();
+        public readonly List<Type> Config = new();
+        public Candidates(Assembly assembly)
+        {
+            foreach (var type in AssemblyManager.GetLoadableTypes(assembly)) {
+                if (type.IsAbstract) continue;
+                if (type.IsSubclassOf(typeof(ModConfig))) Config.Add(type);
+                if (FastLoad.HasAutoloader(type)) Content.Add(type);
+            }
+        }
+    }
+    private static readonly ConditionalWeakTable<Assembly, Candidates> Metadata = new();
+    public static IEnumerable<Type> ContentTypes(Assembly assembly) => Metadata.GetValue(assembly, static a => new Candidates(a)).Content;
+    public static IEnumerable<Type> ConfigTypes(Assembly assembly) => Metadata.GetValue(assembly, static a => new Candidates(a)).Config;
+
+    // Only the two read-only registration/language passes share this result. Keep
+    // developer overrides and localization tooling on the live parser.
+    private static readonly Func<TmodFile, GameCulture, Translations> Parse = typeof(LocalizationLoader)
+        .GetMethod("LoadTranslations", BindingFlags.Static | BindingFlags.NonPublic, new[] { typeof(TmodFile), typeof(GameCulture) })
+        .CreateDelegate<Func<TmodFile, GameCulture, Translations>>();
+    private static readonly ConditionalWeakTable<TmodFile, Translations> English = new();
+
+    public static Translations Translate(TmodFile file, GameCulture culture, HashSet<(string Mod, string Path)> changes)
+    {
+        if (file == null || culture != GameCulture.DefaultCulture || changes.Count != 0) return Parse(file, culture);
+        return English.GetValue(file, static f => Parse(f, GameCulture.DefaultCulture));
+    }
+
+    public static void Clear() => English.Clear();
+
+    public static IEnumerable<string> Discover(string path, string pattern, SearchOption mode) =>
+        Directory.EnumerateFiles(path, pattern, mode);
+
+    public static void ReserveIndex(IDictionary<string, TmodFile.FileEntry> index, TmodFile.FileEntry[] entries) =>
+        ((Dictionary<string, TmodFile.FileEntry>)index).EnsureCapacity(entries.Length);
+
+    public static byte[] ReadEntry(Stream stream, int length)
+    {
+        byte[] result = GC.AllocateUninitializedArray<byte>(length);
+        stream.ReadExactly(result, 0, length);
+        return result;
+    }
+
+    // EntryReadStream still bounds each entry and tracks outstanding readers.
+    // Use positional reads instead of opening and seeking the archive for every
+    // texture. Only tML's owner closes the handle.
+    public static FileStream OpenArchive(string path, out SafeFileHandle handle)
+    {
+        var stream = File.OpenRead(path);
+        // FileStream.SafeFileHandle flushes its read buffer. Get it once before
+        // any concurrent readers can be using the ordinary shared cursor.
+        handle = stream.SafeFileHandle;
+        return stream;
+    }
+
+    public static Stream OpenAsset(SafeFileHandle handle) => new AssetReader(handle);
+
+    private sealed class AssetReader : Stream
+    {
+        private readonly SafeFileHandle handle;
+        public AssetReader(SafeFileHandle handle) => this.handle = handle;
+        public override long Position { get; set; }
+        public override long Length => RandomAccess.GetLength(handle);
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            int n = RandomAccess.Read(handle, buffer.AsSpan(offset, count), Position);
+            Position += n;
+            return n;
+        }
+        public override long Seek(long offset, SeekOrigin origin) => Position = origin switch {
+            SeekOrigin.Begin => offset,
+            SeekOrigin.Current => Position + offset,
+            SeekOrigin.End => Length + offset,
+            _ => throw new ArgumentOutOfRangeException(nameof(origin))
+        };
+        public override void Flush() { }
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

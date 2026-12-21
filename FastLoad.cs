@@ -10,8 +10,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using log4net;
 using Terraria.ModLoader;
-using Terraria.ModLoader.Config;
-using Terraria.ModLoader.Core;
 
 public static class FastLoad
 {
@@ -68,10 +66,6 @@ public static class FastLoad
         return false;
     }
 
-    // Keep tML's original sort and constructor logic, but only sort actual configs.
-    public static IEnumerable<Type> ConfigTypes(Assembly assembly) =>
-        AssemblyManager.GetLoadableTypes(assembly).Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(ModConfig)));
-
     // The same autoloader handles thousands of types. Weak keys let a mod-defined
     // implementation and its delegate disappear when the load context unloads.
     private static readonly ConditionalWeakTable<Type, Action<Mod, Type>> Invokers = new();
@@ -107,6 +101,25 @@ public static class FastLoad
                     result.Add(method);
         total = result.Count;
         return result;
+    }
+
+    // Preserve tML's filter calls (including inherited properties) and enumeration
+    // order without building a separate LINQ pipeline for each content type.
+    public static IEnumerable<MethodBase> SelectMethods(Type type, PreJITFilter filter)
+    {
+        const BindingFlags all = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        bool Accept(MethodBase method) => !method.IsAbstract && !method.ContainsGenericParameters &&
+            method.DeclaringType == type && filter.ShouldJIT(method);
+
+        foreach (var method in type.GetMethods(all | BindingFlags.DeclaredOnly))
+            if (!method.IsSpecialName && Accept(method)) yield return method;
+        foreach (var ctor in type.GetConstructors(all))
+            if (Accept(ctor)) yield return ctor;
+        foreach (var property in type.GetProperties(all)) {
+            if (!filter.ShouldJIT(property)) continue;
+            foreach (var accessor in property.GetAccessors())
+                if (Accept(accessor)) yield return accessor;
+        }
     }
 
     private const int BatchSize = 8;
@@ -147,8 +160,9 @@ public static class FastLoad
         private int hits;
         private int count;
 
-        private int[] ReadOrder(int signature, int n)
+        private int[] ReadOrder(int signature, int[] costs)
         {
+            int n = costs.Length;
             try {
                 if (windows.Count == 0 && File.Exists(file))
                     reader = new BinaryReader(File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete));
@@ -156,12 +170,11 @@ public static class FastLoad
                 if (reader.ReadInt32() == signature) {
                     // Only timings come from disk. Never let cache data choose a method.
                     var order = new int[n];
-                    var priority = new int[n];
                     for (int i = 0; i < n; i++) {
                         order[i] = i;
-                        priority[i] = ~reader.ReadInt32();
+                        costs[i] = ~reader.ReadInt32();
                     }
-                    Array.Sort(priority, order);
+                    Array.Sort(costs, order);
                     hits++;
                     return order;
                 }
@@ -198,7 +211,7 @@ public static class FastLoad
                 int[] order = null;
                 if (file != null) {
                     int signature = window.Signature();
-                    order = ReadOrder(signature, window.Costs.Length);
+                    order = ReadOrder(signature, window.Costs);
                     windows.Add((signature, window.Costs));
                 }
                 for (int i = 0; i < window.Costs.Length; i++)

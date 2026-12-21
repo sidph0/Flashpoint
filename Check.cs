@@ -14,6 +14,8 @@ using Terraria.ModLoader.Config;
 using System.Collections;
 using System.Collections.Concurrent;
 using ReLogic.Content;
+using Terraria.Localization;
+using System.Text;
 using log4net;
 using log4net.Appender;
 using log4net.Config;
@@ -98,9 +100,9 @@ static class Check
         var all = SortedConfigs(types);
         double stock = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
         start = Stopwatch.GetTimestamp();
-        var configs = SortedConfigs(FastLoad.ConfigTypes(engine));
+        var configs = SortedConfigs(Loading.ConfigTypes(engine));
         double filtered = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-        if (!all.SequenceEqual(configs) || !FastLoad.ConfigTypes(typeof(Check).Assembly).SequenceEqual(new[] { typeof(TestConfig) }))
+        if (!all.SequenceEqual(configs) || !Loading.ConfigTypes(typeof(Check).Assembly).SequenceEqual(new[] { typeof(TestConfig) }))
             throw new Exception("Config registration order changed");
         foreach (int pass in new[] { 1, 2 })
             if (!FastLoad.ResizeTypes(typeof(Check).Assembly).SequenceEqual(new[] { typeof(Both) }))
@@ -143,6 +145,30 @@ static class Check
 
     static int OperandSample(int value) => Math.Abs(value) + Math.Abs(value - 1);
 
+    class InheritedProperties { public int Inherited { get; set; } }
+    sealed class Properties : InheritedProperties
+    {
+        public int Included { get; private set; }
+        [NoJIT] public int Excluded { get; set; }
+        public void OpenGeneric<T>() { }
+    }
+
+    static void CheckSelection()
+    {
+        var type = typeof(Properties);
+        var methods = FastLoad.SelectMethods(type, new PreJITFilter()).ToArray();
+        if (!methods.SequenceEqual(new MethodBase[] { type.GetConstructor(Type.EmptyTypes), type.GetProperty("Included").GetMethod }))
+            throw new Exception("JIT included a private accessor, inherited method, open generic or excluded property");
+    }
+
+    static T[] Duplicate<T>(T item) => new[] { item, item };
+    static T[] EmitDuplicate<T>(T value)
+    {
+        using var method = new MonoMod.Utils.DynamicMethodDefinition(typeof(Check)
+            .GetMethod(nameof(Duplicate), BindingFlags.NonPublic | BindingFlags.Static).MakeGenericMethod(typeof(T)));
+        return method.Generate().CreateDelegate<Func<T, T[]>>()(value);
+    }
+
     static void CheckEmitter()
     {
         using var dmd = new MonoMod.Utils.DynamicMethodDefinition(typeof(Check).GetMethod(nameof(OperandSample), BindingFlags.Static | BindingFlags.NonPublic));
@@ -153,6 +179,54 @@ static class Check
         calls[1].Operand = dmd.Definition.Module.ImportReference(typeof(Math).GetMethod(nameof(Math.Sign), new[] { typeof(int) }));
         var changed = dmd.Generate().CreateDelegate<Func<int, int>>();
         if (changed(-3) != 2 || original(-3) != 7) throw new Exception("Stale method after re-emitting a changed hook");
+        if (!EmitDuplicate(17).SequenceEqual(new[] { 17, 17 }) || !EmitDuplicate("text").SequenceEqual(new[] { "text", "text" }))
+            throw new Exception("Generic context leaked across clones");
+    }
+
+    static void CheckArchive()
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        string path = Path.Combine(Path.GetDirectoryName(typeof(Check).Assembly.Location), "Indexed.tmod");
+        TmodFile Archive(string name) => (TmodFile)Activator.CreateInstance(typeof(TmodFile), hidden, null,
+            new object[] { path, name, name == null ? null : new Version(1, 0) }, null);
+        var source = Archive("Indexed");
+        var add = typeof(TmodFile).GetMethod("AddFile", hidden).CreateDelegate<Action<string, byte[]>>(source);
+        var bytes = Encoding.UTF8.GetBytes(new string('a', 16384) + "end");
+        add("Info", new byte[] { 0 });
+        add("raw.png", bytes);
+        add("packed.raw", bytes);
+        add("Localization/en-US.hjson", Encoding.UTF8.GetBytes("{\"Greeting\":\"Hello\"}"));
+        typeof(TmodFile).GetMethod("Save", hidden).Invoke(source, null);
+        var file = Archive(null);
+        using (file.Open()) {
+            using var initial = file.GetStream("raw.png", true);
+            if (initial.ReadByte() != 'a') throw new Exception("Initial asset open failed");
+        }
+        using var opened = file.Open();
+        if (!file.Single(f => f.Name == "packed.raw").IsCompressed) throw new Exception("Expected compressed test data");
+        using var raw = file.GetStream("raw.png", true);
+        raw.Seek(bytes.Length - 3, SeekOrigin.Begin);
+        Parallel.For(0, 6, i => {
+            var data = new byte[bytes.Length];
+            using var asset = file.GetStream(i % 2 == 0 ? "packed.raw" : "raw.png", i != 0);
+            asset.ReadExactly(data);
+            if (!data.SequenceEqual(bytes) || asset.ReadByte() != -1) throw new Exception("Overlapping asset reads");
+        });
+        if (raw.ReadByte() != 'e' || raw.ReadByte() != 'n' || raw.ReadByte() != 'd' || raw.ReadByte() != -1 ||
+            !file.GetBytes("packed.raw").SequenceEqual(bytes)) throw new Exception("Entry cursor changed");
+        try { Loading.ReadEntry(new MemoryStream(new byte[1]), 2); throw new Exception("Accepted short entry"); }
+        catch (EndOfStreamException) { }
+
+        var changes = new HashSet<(string, string)>();
+        var first = Loading.Translate(file, GameCulture.DefaultCulture, changes);
+        if (!first.SequenceEqual(new[] { ("Greeting", "Hello") })) throw new Exception("Translation content changed");
+        changes.Add(("Indexed", "Localization/en-US.hjson"));
+        if (ReferenceEquals(first, Loading.Translate(file, GameCulture.DefaultCulture, changes))) throw new Exception("Live edit ignored");
+        changes.Clear();
+        if (!ReferenceEquals(first, Loading.Translate(file, GameCulture.DefaultCulture, changes))) throw new Exception("Translation parsed twice");
+        Loading.Clear();
+        if (ReferenceEquals(first, Loading.Translate(file, GameCulture.DefaultCulture, changes))) throw new Exception("Translations survived unload");
+        Console.WriteLine("Verified concurrent compressed and raw assets, entry bounds, translation reuse and live-edit bypass");
     }
 
     static void CheckTransfers()
@@ -358,7 +432,9 @@ static class Check
         if (flashpoint) CheckProfile(args[1] == "cold");
         if (flashpoint && args[1] == "cached") {
             CheckEnginePreload();
+            CheckSelection();
             CheckRegistration();
+            CheckArchive();
             CheckDaybreak();
             CheckTransfers();
             await CheckPlans(log);

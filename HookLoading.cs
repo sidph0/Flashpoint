@@ -12,6 +12,27 @@ using Terraria.ModLoader;
 
 public static class OperandCache
 {
+    public static Type ResolveType(Module module, int token, Type[] types, Type[] methods, ref Dictionary<int, Type> cache)
+    {
+        cache ??= new();
+        if (!cache.TryGetValue(token, out var value)) cache[token] = value = module.ResolveType(token, types, methods);
+        return value;
+    }
+
+    public static MethodBase ResolveMethod(Module module, int token, Type[] types, Type[] methods, ref Dictionary<int, MethodBase> cache)
+    {
+        cache ??= new();
+        if (!cache.TryGetValue(token, out var value)) cache[token] = value = module.ResolveMethod(token, types, methods);
+        return value;
+    }
+
+    public static FieldInfo ResolveField(Module module, int token, Type[] types, Type[] methods, ref Dictionary<int, FieldInfo> cache)
+    {
+        cache ??= new();
+        if (!cache.TryGetValue(token, out var value)) cache[token] = value = module.ResolveField(token, types, methods);
+        return value;
+    }
+
     // The caller owns this local for one Generate invocation. Cecil operands can
     // change between emits, and equal names can refer to different assemblies.
     public static MemberInfo ResolveOperand(MemberReference operand, ref Dictionary<MemberReference, MemberInfo> resolved)
