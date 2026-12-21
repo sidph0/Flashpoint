@@ -195,9 +195,12 @@ static class Check
         add("Info", new byte[] { 0 });
         add("raw.png", bytes);
         add("packed.raw", bytes);
+        add("prepared.rawimg", bytes);
         add("Localization/en-US.hjson", Encoding.UTF8.GetBytes("{\"Greeting\":\"Hello\"}"));
         typeof(TmodFile).GetMethod("Save", hidden).Invoke(source, null);
-        var file = Archive(null);
+        Startup.ReadHeader(path);
+        var file = Startup.Archive(path);
+        if (file.Name != "Indexed") throw new Exception("Early archive header was not available at discovery");
         using (file.Open()) {
             using var initial = file.GetStream("raw.png", true);
             if (initial.ReadByte() != 'a') throw new Exception("Initial asset open failed");
@@ -227,6 +230,37 @@ static class Check
         Loading.Clear();
         if (ReferenceEquals(first, Loading.Translate(file, GameCulture.DefaultCulture, changes))) throw new Exception("Translations survived unload");
         Console.WriteLine("Verified concurrent compressed and raw assets, entry bounds, translation reuse and live-edit bypass");
+
+        var types = new[] { typeof(Ordinary), typeof(Both), typeof(TestConfig) };
+        var folder = Path.Combine(Path.GetDirectoryName(path), "StartupCache");
+        void Verify(bool warm) {
+            StartupCache.Start(new[] { file });
+            var meta = StartupCache.Current.Classify(file, types);
+            if (meta[4] != 0 || meta[9] != 2 || meta[14] != 1) throw new Exception("Wrong registration metadata");
+            using var image = file.GetStream("prepared.rawimg", true);
+            var data = new byte[bytes.Length];
+            image.ReadExactly(data);
+            if (!data.SequenceEqual(bytes) || image.ReadByte() != -1) throw new Exception("Changed prepared image");
+            if (StartupCache.Current.TextureHits != (warm ? 1 : 0) || StartupCache.Current.IndexHits != (warm ? 1 : 0))
+                throw new Exception("Incorrect cache reuse");
+            StartupCache.Finish();
+        }
+        Verify(false);
+        Verify(true);
+        foreach (string slot in new[] { "textures", "0.types" }) {
+            string saved = Path.Combine(folder, slot);
+            var corrupt = File.ReadAllBytes(saved);
+            corrupt[^1] ^= 1;
+            File.WriteAllBytes(saved, corrupt);
+        }
+        Verify(false);
+        Verify(true);
+        var dependency = Archive(null);
+        using (dependency.Open()) { }
+        var other = new StartupCache(folder, new[] { file, dependency });
+        other.Classify(file, types);
+        if (other.IndexHits != 0) throw new Exception("Changed mod set reused old metadata");
+        Console.WriteLine("Verified persistent startup data, damage recovery and pack invalidation");
     }
 
     static void CheckTransfers()

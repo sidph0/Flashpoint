@@ -1,0 +1,167 @@
+using System;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Security.Cryptography;
+using System.Threading;
+using Terraria.ModLoader.Core;
+
+// One replaceable generation per installation. Only data, never executable code.
+public sealed class StartupCache
+{
+    public static StartupCache Current { get; private set; }
+    private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "StartupCache");
+    private const int MaxAssets = 128 * 1024 * 1024;
+    private readonly string folder;
+    private readonly byte[] key;
+    private readonly Dictionary<TmodFile, int> ids = new();
+    private readonly ConcurrentDictionary<long, ArraySegment<byte>> images = new();
+    private int bytes, hits, indexes, dirty;
+    public int TextureHits => hits;
+    public int IndexHits => indexes;
+
+    public static void Start(TmodFile[] files) => Current = new StartupCache(Root, files);
+    public static void Reset() => Current = null;
+
+    public StartupCache(string folder, TmodFile[] files)
+    {
+        this.folder = folder;
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(typeof(StartupCache).Module.ModuleVersionId.ToByteArray());
+        hash.AppendData(typeof(TmodFile).Module.ModuleVersionId.ToByteArray());
+        foreach (var file in files) {
+            ids.Add(file, ids.Count);
+            hash.AppendData(file.Hash);
+        }
+        key = hash.GetHashAndReset();
+        ReadImages();
+    }
+
+    private byte[] Read(string name, int max)
+    {
+        string path = Path.Combine(folder, name);
+        if (!File.Exists(path)) return null;
+        try {
+            using var file = File.OpenRead(path);
+            if (file.Length < 64 || file.Length > max + 64L) return null;
+            Span<byte> header = stackalloc byte[64];
+            file.ReadExactly(header);
+            if (!header[..32].SequenceEqual(key)) return null;
+            byte[] data = GC.AllocateUninitializedArray<byte>((int)file.Length - 64);
+            file.ReadExactly(data);
+            return header[32..].SequenceEqual(SHA256.HashData(data)) ? data : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+            FastLoad.Mark("Startup cache unavailable; using original mod files.");
+            return null;
+        }
+    }
+
+    private void Save(string name, ReadOnlySpan<byte> data)
+    {
+        var path = Path.Combine(folder, name);
+        var temp = path + "." + Guid.NewGuid().ToString("N");
+        try {
+            Directory.CreateDirectory(folder);
+            try {
+                using (var output = File.Open(temp, FileMode.CreateNew, FileAccess.Write)) {
+                    output.Write(key);
+                    output.Write(SHA256.HashData(data));
+                    output.Write(data);
+                }
+                File.Move(temp, path, true);
+            }
+            finally { File.Delete(temp); }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+            FastLoad.Mark("Startup cache not writable; continuing without persistence.");
+        }
+    }
+
+    // Only classify types admitted by this run's dependency checks. Persist their
+    // module-local identities, never objects, constructors or live config values.
+    public byte[] Classify(TmodFile file, Type[] types)
+    {
+        var slot = ids[file] + ".types";
+        var data = Read(slot, types.Length * 5);
+        if (data?.Length == types.Length * 5) {
+            int i = 0;
+            while (i < types.Length && data[i * 5 + 4] <= 3 &&
+                BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(i * 5)) == types[i].MetadataToken) i++;
+            if (i == types.Length) {
+                Interlocked.Increment(ref indexes);
+                return data;
+            }
+        }
+        data = new byte[types.Length * 5];
+        for (int i = 0; i < types.Length; i++) {
+            BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(i * 5), types[i].MetadataToken);
+            data[i * 5 + 4] = Loading.Classification(types[i]);
+        }
+        Save(slot, data);
+        return data;
+    }
+
+    private void ReadImages()
+    {
+        byte[] data = Read("textures", MaxAssets);
+        if (data == null) return;
+        for (int pos = 0; pos < data.Length;) {
+            if (data.Length - pos < 12) { images.Clear(); return; }
+            long id = BinaryPrimitives.ReadInt64LittleEndian(data.AsSpan(pos));
+            int length = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos + 8));
+            pos += 12;
+            if (length < 12 || length > data.Length - pos) { images.Clear(); return; }
+            images[id] = new ArraySegment<byte>(data, pos, length);
+            pos += length;
+        }
+        bytes = data.Length;
+    }
+
+    public static Stream Open(TmodFile file, TmodFile.FileEntry entry, bool independent)
+    {
+        var cache = Current;
+        if (cache == null || !independent || !file.IsOpen || !entry.IsCompressed ||
+            entry.Length is < 12 or > 1048576 || !entry.Name.EndsWith(".rawimg", StringComparison.Ordinal) ||
+            !cache.ids.TryGetValue(file, out int index)) return file.GetStream(entry, independent);
+        return cache.Image(file, entry, ((long)index << 32) | (uint)entry.Offset);
+    }
+
+    private Stream Image(TmodFile file, TmodFile.FileEntry entry, long id)
+    {
+        if (images.TryGetValue(id, out var data) && data.Count == entry.Length) {
+            Interlocked.Increment(ref hits);
+            return new MemoryStream(data.Array, data.Offset, data.Count, writable: false);
+        }
+        int cost = entry.Length + 12;
+        if (Interlocked.Add(ref bytes, cost) > MaxAssets) {
+            Interlocked.Add(ref bytes, -cost);
+            return file.GetStream(entry, true);
+        }
+        using var input = file.GetStream(entry, true);
+        var raw = Loading.ReadEntry(input, entry.Length);
+        if (images.TryAdd(id, new ArraySegment<byte>(raw))) Interlocked.Exchange(ref dirty, 1);
+        else Interlocked.Add(ref bytes, -cost);
+        return new MemoryStream(raw, writable: false);
+    }
+
+    public static void Finish()
+    {
+        var cache = Current;
+        Reset();
+        if (cache == null) return;
+        if (cache.dirty != 0) {
+            using var data = new MemoryStream(cache.bytes);
+            using var writer = new BinaryWriter(data);
+            foreach (var (id, image) in cache.images) {
+                writer.Write(id);
+                writer.Write(image.Count);
+                writer.Write(image.AsSpan());
+            }
+            cache.Save("textures", data.GetBuffer().AsSpan(0, (int)data.Length));
+        }
+        FastLoad.Mark($"Startup reuse: {cache.indexes}/{cache.ids.Count} type indexes, {cache.hits} texture reads, {cache.images.Count} prepared textures");
+    }
+}

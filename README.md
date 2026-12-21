@@ -8,6 +8,12 @@ Flashpoint saves **compilation plans, not native code**, under `Client/JitPlans`
 2. From the repository folder, run `pwsh -NoProfile -File .\Build.ps1`. For a different Steam library, add `-SteamPath 'D:\SteamLibrary\steamapps\common\tModLoader'`. The build checks the release and compares method selection with the original loader.
 3. Keep Steam open and run `Flashpoint.bat`. The executable files are separate, but the client uses your normal mods, settings, characters and worlds. Back up saves first. Do not run both clients at once. Launch tModLoader normally through Steam to switch back.
 
+## Faster repeat launches
+
+Flashpoint overlaps local archive indexing with graphics startup. It saves registration metadata and up to 128 MiB of decompressed startup textures in `Client/StartupCache`. Changes to the ordered mod set, its archive hashes or the loader invalidate this data. Close Flashpoint and delete `Client/StartupCache` to rebuild it. The cache stays local and does not replace server checks.
+
+For **warm standby**, run `Flashpoint.bat -profile MyServer -standby`. Save and exit the world normally, then minimize the game at the main menu. Restore it from the Windows taskbar to resume. This keeps the loaded client in memory. It does not keep a multiplayer connection open or accelerate the first launch. Quit the game before running a pack updater or switching profiles.
+
 ## Multiplayer profiles
 
 Start `Flashpoint.bat -profile MyServer` before joining. Use a different short alias for each server, not its address or password. The first run copies your enabled list and mod settings into `Client/Profiles/server-MyServer`. Join normally and accept any required changes. After you enter the world, Flashpoint remembers the loaded versions, hashes, dependencies and server configurations locally.

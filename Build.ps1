@@ -29,7 +29,7 @@ function Compile($name, $target, $out, $refs, $extra = @()) {
 
 $refs = foreach ($lib in 'System.Private.CoreLib','System.Runtime','System.Threading.Tasks.Parallel','System.Threading','System.Console','System.Linq','System.Collections','System.Runtime.Loader','mscorlib','netstandard') { "$runtime\$lib.dll" }
 $refs += $original, $log, "$runtime\System.Security.Cryptography.dll", "$runtime\System.Text.Json.dll", "$steam\Libraries\FNA\1.0.0\FNA.dll", "$steam\Libraries\ReLogic\1.0.0\ReLogic.dll"
-$refs += "$runtime\System.Collections.Concurrent.dll", "$runtime\System.Linq.Expressions.dll"
+$refs += "$runtime\System.Collections.Concurrent.dll", "$runtime\System.Linq.Expressions.dll", "$runtime\System.Diagnostics.Process.dll", "$runtime\System.ComponentModel.Primitives.dll"
 $monoMod = 'Libraries\monomod.utils\25.0.10\lib\net8.0\MonoMod.Utils.dll'
 if ((Get-FileHash "$steam\$monoMod").Hash -ne 'CDD4A988BE5ADF4603099458069158EB7D08C93880FF2E1A471908F73AECC2BC') {
     throw 'Unexpected MonoMod.Utils release.'
@@ -44,7 +44,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs", "$PSScriptRoot\HookLoading.cs", "$PSScriptRoot\Loading.cs")
+Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs", "$PSScriptRoot\HookLoading.cs", "$PSScriptRoot\Loading.cs", "$PSScriptRoot\Startup.cs", "$PSScriptRoot\StartupCache.cs")
 
 # Keep tML's assembly identity, mod filters, validation, order and exception handling.
 $resolver = [DefaultAssemblyResolver]::new()
@@ -136,6 +136,10 @@ try {
     $open = One ($stream.Body.Instructions | Where-Object { $_.Operand -like '*System.IO.File::OpenRead*' })
     $open.Previous.Operand = $handle
     $open.Operand = Hook OpenAsset Loading
+    $named = One ($archive.Methods | Where-Object { $_.Name -eq 'GetStream' -and $_.Parameters[0].ParameterType.Name -eq 'String' })
+    $byEntry = One ($named.Body.Instructions | Where-Object { $_.Operand -like '*TmodFile::GetStream(*' })
+    $byEntry.OpCode = [OpCodes]::Call
+    $byEntry.Operand = Hook Open StartupCache
 
     $locale = $engine.GetType('Terraria.ModLoader.LocalizationLoader')
     foreach ($method in ($locale.Methods | Where-Object Name -in 'Autoload','LoadModTranslations')) {
@@ -186,6 +190,23 @@ try {
 
     # Use Terraria's quick splash. DrawSplash still waits for assets, music, art and engine JIT.
     $main = $engine.GetType('Terraria.Main')
+    # The graphics thread remains the only owner of FNA and Steam calls.
+    $graphics = One ($main.Methods | Where-Object Name -eq LoadContent)
+    $il = $graphics.Body.GetILProcessor()
+    $il.InsertBefore($graphics.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook BeginDiscovery Startup)))
+    foreach ($fn in 'Update','Draw') {
+        $frame = One ($main.Methods | Where-Object Name -eq $fn)
+        $il = $frame.Body.GetILProcessor()
+        $first = $frame.Body.Instructions[0]
+        if ($fn -eq 'Update') {
+            $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+            $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Pause Standby)))
+        } else {
+            $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook SkipDraw Standby)))
+        }
+        $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse, $first))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
+    }
     # Display only: the loader version is part of the multiplayer handshake.
     $menuVersion = One ($main.Methods | Where-Object Name -eq DrawVersionNumber)
     $label = One ($menuVersion.Body.Instructions | Where-Object { $_.Operand -like '*ModLoader::get_versionedName()' })
@@ -252,6 +273,11 @@ try {
     $invoke.OpCode = [OpCodes]::Call
     $invoke.Operand = Hook LoadContent
     $load = One ($content.Methods | Where-Object Name -eq Load)
+    # The final ret is a leave target. Replace it so every successful load seals the cache.
+    $ret = One ($load.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })
+    $ret.OpCode = [OpCodes]::Call
+    $ret.Operand = Hook Finish StartupCache
+    $load.Body.GetILProcessor().Emit([OpCodes]::Ret)
     # Install before content registration, dispose after all mod unload callbacks.
     foreach ($phase in @{Install=$load; Uninstall=(One ($content.Methods | Where-Object Name -eq Unload))}.GetEnumerator()) {
         $il = $phase.Value.Body.GetILProcessor()
@@ -292,6 +318,39 @@ try {
     $il.InsertAfter($limit, $il.Create([OpCodes]::Call, (Hook CollectionLimit)))
 
     $organizer = $engine.GetType('Terraria.ModLoader.Core.ModOrganizer')
+    $tryRead = One ($organizer.Methods | Where-Object Name -eq TryReadLocalMod)
+    $create = One ($tryRead.Body.Instructions | Where-Object { $_.Operand -like '*TmodFile::.ctor*' })
+    if ($create.Previous.OpCode.Code -ne 'Ldnull' -or $create.Previous.Previous.OpCode.Code -ne 'Ldnull') { throw 'Unexpected archive constructor' }
+    $create.Previous.OpCode = [OpCodes]::Nop
+    $create.Previous.Previous.OpCode = [OpCodes]::Nop
+    $create.OpCode = [OpCodes]::Call
+    $create.Operand = Hook Archive Startup
+    $findMods = One ($organizer.Methods | Where-Object Name -eq FindMods)
+    $il = $findMods.Body.GetILProcessor()
+    $il.InsertBefore($findMods.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook EndDiscovery Startup)))
+
+    # Scope reuse to a single call to the startup notification chain, never to a join.
+    $menu = One ($main.Methods | Where-Object Name -eq DrawMenu)
+    $chain = One ($menu.Body.Instructions | Where-Object { $_.Operand -like '*Interface::ModLoaderMenus(*' })
+    $il = $menu.Body.GetILProcessor()
+    $il.InsertBefore($chain, $il.Create([OpCodes]::Call, (Hook BeginMenu Startup)))
+    $il.InsertAfter($chain, $il.Create([OpCodes]::Call, (Hook EndMenu Startup)))
+    $workshop = One ($organizer.Methods | Where-Object Name -eq FindWorkshopMods)
+    $il = $workshop.Body.GetILProcessor()
+    $first = $workshop.Body.Instructions[0]
+    $miss = $il.Create([OpCodes]::Pop)
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Snapshot Startup)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Dup))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $miss))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Castclass, $workshop.ReturnType))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
+    $il.InsertBefore($first, $miss)
+    $ret = $workshop.Body.Instructions[-1]
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Dup))
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook Remember Startup)))
+    $changed = One ($organizer.Methods | Where-Object Name -eq LocalModsChanged)
+    $il = $changed.Body.GetILProcessor()
+    $il.InsertBefore($changed.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook EndMenu Startup)))
     $find = One ($organizer.Methods | Where-Object Name -eq FindAllMods)
     foreach ($files in ($find.Body.Instructions | Where-Object { $_.Operand -like '*Directory::GetFiles*' })) {
         if ($files.Next.Operand.Name -ne 'ReadModFiles') { throw 'Unexpected discovery consumer' }

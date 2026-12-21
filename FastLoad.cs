@@ -160,23 +160,16 @@ public static class FastLoad
         private int hits;
         private int count;
 
-        private int[] ReadOrder(int signature, int[] costs)
+        private bool ReadCosts(int signature, int[] costs)
         {
-            int n = costs.Length;
             try {
                 if (windows.Count == 0 && File.Exists(file))
                     reader = new BinaryReader(File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete));
-                if (reader == null) return null;
+                if (reader == null) return false;
                 if (reader.ReadInt32() == signature) {
-                    // Only timings come from disk. Never let cache data choose a method.
-                    var order = new int[n];
-                    for (int i = 0; i < n; i++) {
-                        order[i] = i;
-                        costs[i] = ~reader.ReadInt32();
-                    }
-                    Array.Sort(costs, order);
+                    for (int i = 0; i < costs.Length; i++) costs[i] = reader.ReadInt32();
                     hits++;
-                    return order;
+                    return true;
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
@@ -184,11 +177,14 @@ public static class FastLoad
             }
             reader?.Dispose();
             reader = null;
-            return null;
+            return false;
         }
 
         public IEnumerable<(Window Window, int Index)> Schedule(IEnumerable<MethodBase> candidates)
         {
+            // Keep the cold path streaming. With a matching plan, use a bounded
+            // lookahead to start expensive batches before nearby cheap ones.
+            PriorityQueue<(Window, int), (int, int)> queue = null;
             // One producer evaluates tML's filters in order. Workers can start on the
             // first window while the producer discovers the rest of the mod.
             foreach (var methods in candidates.Chunk(WindowSize)) {
@@ -208,15 +204,26 @@ public static class FastLoad
                     file = Path.Combine(root, "JitPlans", "v1", methods[0].Module.ModuleVersionId + ".bin");
                 }
                 count += methods.Length;
-                int[] order = null;
                 if (file != null) {
                     int signature = window.Signature();
-                    order = ReadOrder(signature, window.Costs);
+                    bool planned = ReadCosts(signature, window.Costs);
                     windows.Add((signature, window.Costs));
+                    if (planned) {
+                        queue ??= new();
+                        for (int i = 0; i < window.Costs.Length; i++) {
+                            int priority = i * BatchSize < first ? int.MinValue : ~window.Costs[i];
+                            queue.Enqueue((window, i), (priority, count + i));
+                        }
+                        // Drain the first window immediately, then schedule in groups of four.
+                        if (hits == 1 || queue.Count >= 4 * WindowSize / BatchSize)
+                            while (queue.Count > 0) yield return queue.Dequeue();
+                        continue;
+                    }
                 }
-                for (int i = 0; i < window.Costs.Length; i++)
-                    yield return (window, order == null ? i : order[i]);
+                while (queue?.Count > 0) yield return queue.Dequeue();
+                for (int i = 0; i < window.Costs.Length; i++) yield return (window, i);
             }
+            while (queue?.Count > 0) yield return queue.Dequeue();
         }
 
         public void Close() => reader?.Dispose();

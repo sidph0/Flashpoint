@@ -21,12 +21,18 @@ public static class Loading
     private static readonly Type Context = typeof(AssemblyManager).GetNestedType("ModLoadContext", BindingFlags.NonPublic);
     private static readonly FieldInfo Dependencies = Context.GetField("dependencies");
     private static readonly FieldInfo MainAssembly = Context.GetField("assembly");
+    private static readonly FieldInfo Archive = Context.GetField("modFile");
     private static readonly MethodInfo Load = Context.GetMethod("LoadAssemblies");
 
     public static void PrepareGroup(IReadOnlyList<AssemblyLoadContext> contexts, int next, CancellationToken token)
     {
         int start = next - 1; // SetCurrentMod already advanced the progress counter.
         if (MainAssembly.GetValue(contexts[start]) != null) return;
+        if (start == 0) {
+            var files = new TmodFile[contexts.Count];
+            for (int i = 0; i < files.Length; i++) files[i] = (TmodFile)Archive.GetValue(contexts[i]);
+            StartupCache.Start(files);
+        }
 
         // Let tML initialize its process-wide redirects before any concurrent loads.
         // Do not reorder a forward reference, or run the debugger's dump path concurrently.
@@ -40,7 +46,7 @@ public static class Loading
             var context = contexts[index];
             Load.CreateDelegate<Action>(context)();
             var assembly = (Assembly)MainAssembly.GetValue(context);
-            Metadata.GetValue(assembly, static a => new Candidates(a));
+            Metadata.Add(assembly, new Candidates(assembly, (TmodFile)Archive.GetValue(context)));
         }
         if (end == next) Prepare(start);
         else Parallel.For(start, end, new ParallelOptions { CancellationToken = token }, Prepare);
@@ -59,15 +65,20 @@ public static class Loading
     {
         public readonly List<Type> Content = new();
         public readonly List<Type> Config = new();
-        public Candidates(Assembly assembly)
+        public Candidates(Assembly assembly, TmodFile file = null)
         {
-            foreach (var type in AssemblyManager.GetLoadableTypes(assembly)) {
-                if (type.IsAbstract) continue;
-                if (type.IsSubclassOf(typeof(ModConfig))) Config.Add(type);
-                if (FastLoad.HasAutoloader(type)) Content.Add(type);
+            var types = AssemblyManager.GetLoadableTypes(assembly);
+            var flags = file == null ? null : StartupCache.Current.Classify(file, types);
+            for (int i = 0; i < types.Length; i++) {
+                int kind = flags == null ? Classification(types[i]) : flags[i * 5 + 4];
+                if ((kind & 1) != 0) Config.Add(types[i]);
+                if ((kind & 2) != 0) Content.Add(types[i]);
             }
         }
     }
+
+    internal static byte Classification(Type type) => (byte)(type.IsAbstract ? 0 :
+        (type.IsSubclassOf(typeof(ModConfig)) ? 1 : 0) | (FastLoad.HasAutoloader(type) ? 2 : 0));
     private static readonly ConditionalWeakTable<Assembly, Candidates> Metadata = new();
     public static IEnumerable<Type> ContentTypes(Assembly assembly) => Metadata.GetValue(assembly, static a => new Candidates(a)).Content;
     public static IEnumerable<Type> ConfigTypes(Assembly assembly) => Metadata.GetValue(assembly, static a => new Candidates(a)).Config;
@@ -85,7 +96,11 @@ public static class Loading
         return English.GetValue(file, static f => Parse(f, GameCulture.DefaultCulture));
     }
 
-    public static void Clear() => English.Clear();
+    public static void Clear()
+    {
+        StartupCache.Reset();
+        English.Clear();
+    }
 
     public static IEnumerable<string> Discover(string path, string pattern, SearchOption mode) =>
         Directory.EnumerateFiles(path, pattern, mode);
