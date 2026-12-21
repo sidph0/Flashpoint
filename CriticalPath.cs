@@ -53,6 +53,9 @@ internal static class CriticalPath
         void Enqueue(int id) => ready.Enqueue(id, (-path[id], id));
         for (int i = start; i < n; i++) if (remaining[i] == 0) Enqueue(i);
         int pending = n - start;
+        long waiting = 0;
+        long busy = 0;
+        long started = Stopwatch.GetTimestamp();
         bool failed = false;
         void Wake() { lock (ready) Monitor.PulseAll(ready); }
         using var cancel = token.Register(Wake);
@@ -62,7 +65,11 @@ internal static class CriticalPath
                 while (true) {
                     int id;
                     lock (ready) {
-                        while (pending != 0 && !failed && !token.IsCancellationRequested && ready.Count == 0) Monitor.Wait(ready);
+                        while (pending != 0 && !failed && !token.IsCancellationRequested && ready.Count == 0) {
+                            long pause = Stopwatch.GetTimestamp();
+                            Monitor.Wait(ready);
+                            waiting += Stopwatch.GetTimestamp() - pause;
+                        }
                         token.ThrowIfCancellationRequested();
                         if (failed || pending == 0) return;
                         id = ready.Dequeue();
@@ -71,10 +78,15 @@ internal static class CriticalPath
                     prepare(id);
                     cost[id] = (int)Math.Min(int.MaxValue, Stopwatch.GetTimestamp() - begin);
                     lock (ready) {
+                        busy += cost[id];
                         pending--;
                         if (children[id] != null)
-                            foreach (int child in children[id]) if (--remaining[child] == 0) Enqueue(child);
-                        Monitor.PulseAll(ready);
+                            foreach (int child in children[id]) {
+                                if (--remaining[child] != 0) continue;
+                                Enqueue(child);
+                                Monitor.Pulse(ready);
+                            }
+                        if (pending == 0) Monitor.PulseAll(ready);
                     }
                 }
             }
@@ -84,11 +96,18 @@ internal static class CriticalPath
             }
         }
         int width = Math.Min(n - start, Math.Clamp(Environment.ProcessorCount / 2, 1, 8));
+        // Bound the first run as well; offline factory binding shares the CPU
+        // with metadata, hooks and graphics. Grow only on measured demand.
+        var history = cache?.Read("parallelism", sizeof(int));
+        width = Math.Min(width, history?.Length == sizeof(int) ? Math.Max(2, BitConverter.ToInt32(history)) : 4);
         var workers = new Task[width - 1];
         for (int i = 0; i < workers.Length; i++) workers[i] = Task.Run(Worker);
         try { Worker(); }
         finally { Task.WhenAll(workers).GetAwaiter().GetResult(); }
         cache?.Save("critical", MemoryMarshal.AsBytes(cost.AsSpan()));
+        double average = (double)busy / Math.Max(1, Stopwatch.GetTimestamp() - started);
+        cache?.Save("parallelism", BitConverter.GetBytes((int)Math.Ceiling(average) + 1));
+        FastLoad.Mark($"Workers: {width}, effective concurrency {average:F2}, dependency waits {waiting * 1000.0 / Stopwatch.Frequency:F0} thread-ms");
         FastLoad.Mark($"Critical path: {n-start} assemblies, {width} workers, measured priorities: {data != null}");
     }
 }

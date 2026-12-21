@@ -209,6 +209,42 @@ static class Check
         catch (OperationCanceledException) { }
     }
 
+    class Early : GlobalItem
+    {
+        public override bool AppliesToEntity(Terraria.Item item, bool lateInstantiation) => item.type == 17;
+    }
+    class Late : GlobalItem
+    {
+        public override bool AppliesToEntity(Terraria.Item item, bool lateInstantiation) => lateInstantiation && item.type == 18;
+    }
+    class Mutable : GlobalItem
+    {
+        public override bool AppliesToEntity(Terraria.Item item, bool lateInstantiation) => item.stack == 17;
+    }
+
+    static void CheckCompiler()
+    {
+        foreach (var (type, id, second) in new[] { (typeof(Early), 17, false), (typeof(Late), 18, true) }) {
+            if (!GlobalPlan.Literal(type.GetMethod("AppliesToEntity"), typeof(Terraria.Item), out int selected, out bool late) || selected != id || second != late)
+                throw new Exception("Incorrect static modifier predicate");
+        }
+        if (GlobalPlan.Literal(typeof(Mutable).GetMethod("AppliesToEntity"), typeof(Terraria.Item), out _, out _))
+            throw new Exception("Mutable predicate was compiled");
+        using var module = Mono.Cecil.ModuleDefinition.CreateModule("test", Mono.Cecil.ModuleKind.Dll);
+        var code = new List<Mono.Cecil.Cil.Instruction>();
+        foreach (int n in new[] { 0, 2, 3, 4 }) code.Add(Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4, n));
+        code.Add(Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Call, module.ImportReference(typeof(Terraria.Item).GetMethod("sellPrice"))));
+        code.Add(Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Ldc_I4_2));
+        code.Add(Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Mul));
+        code.Add(Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Stfld, module.ImportReference(typeof(Terraria.Item).GetField("value"))));
+        int pos = 0;
+        if (!ContentDatabase.Evaluate(code, ref pos, out int value, out bool price) || !price || value != 2 * Terraria.Item.sellPrice(0, 2, 3, 4))
+            throw new Exception("Incorrect price folding");
+        code[4] = Mono.Cecil.Cil.Instruction.Create(Mono.Cecil.Cil.OpCodes.Call, module.ImportReference(typeof(Environment).GetMethod("get_TickCount")));
+        pos = 0;
+        if (ContentDatabase.Evaluate(code, ref pos, out _, out _)) throw new Exception("Dynamic call was folded");
+    }
+
     static void CheckTemplates()
     {
         StartupCache.Start(Array.Empty<TmodFile>(), offline: true);
@@ -747,6 +783,7 @@ static class Check
             CheckSelection();
             CheckSchedule();
             CheckItemHeaders();
+            CheckCompiler();
             CheckTemplates();
             CheckSnapshot();
             CheckRegistration();

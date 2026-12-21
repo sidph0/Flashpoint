@@ -10,6 +10,8 @@ public static class Registrar
 {
     private sealed record Factory(Func<int, ILoadable> Create, int Index);
     private static readonly ConditionalWeakTable<Type, Factory> Factories = new();
+    private static readonly ConditionalWeakTable<Type, Func<ILoadable>> Compiled = new();
+    internal static void Bind(Type type, Func<ILoadable> factory) => Compiled.Add(type, factory);
     private static int registrations;
     public static int Count => registrations;
     public static void Reset() => registrations = 0;
@@ -47,9 +49,10 @@ public static class Registrar
     // Called from the stock ILoadable autoloader, after all config and side checks.
     public static bool TryRegister(Mod mod, Type type)
     {
-        if (!Factories.TryGetValue(type, out var factory)) return false;
+        Factory factory = null;
+        if (!Compiled.TryGetValue(type, out var compiled) && !Factories.TryGetValue(type, out factory)) return false;
         ILoadable instance;
-        try { instance = factory.Create(factory.Index); }
+        try { instance = compiled != null ? compiled() : factory.Create(factory.Index); }
         catch (Exception ex) { throw new TargetInvocationException(ex); }
         mod.AddContent(instance);
         Interlocked.Increment(ref registrations);

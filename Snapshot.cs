@@ -34,7 +34,7 @@ internal sealed class Snapshot
         if (!File.Exists(path)) return state;
         try {
             using var stream = File.OpenRead(path);
-            if (stream.Length > Limit) return state;
+            if (stream.Length < 4 || stream.Length > Limit) return state;
             using var input = new BinaryReader(stream);
             if (input.ReadInt32() != 1) return state;
             while (stream.Position < stream.Length) {
@@ -68,7 +68,7 @@ internal sealed class Snapshot
 
     public void Keep(string slot, byte[] key, byte[] data)
     {
-        if (slot.Length > 255 || key.Length != 32 || slot is "textures" or "hooks" or "il-edits" or "requests" or "critical" or "recipe-index" || slot.EndsWith(".linked", StringComparison.Ordinal)) return;
+        if (slot.Length > 255 || key.Length != 32 || slot is "textures" or "hooks" or "il-edits" or "requests" or "critical" or "parallelism" or "recipe-index" or "registration" || slot.EndsWith(".linked", StringComparison.Ordinal)) return;
         lock (entries) {
             if (size + data.Length + slot.Length + 73 > Limit) return;
             if (entries.Remove(slot, out var old)) size -= old.Data.Length + slot.Length + 69;

@@ -30,6 +30,10 @@ Both modes learn successful immediate texture requests during loading. The next 
 
 Fixed packs keep a local data snapshot in `Client/StartupCache/warm.bin`. It contains reusable data, not process memory. A new launch checks each section against its mod or pack identity. Forge links supported Calamity edits and compiles constant-only entity defaults. The runtime keeps gameplay callbacks, item instances and server validation live. Compatible flight UI and boss textures load on demand, with advance requests at world entry and boss spawn. Use `-auditload` to compare restored defaults and geometry to the normal callbacks. No service or automatic prelaunch is installed.
 
+## Registration and entity diagnostics
+
+Fixed mode records registration in `Client/StartupCache/registration` and replays it into a separate registry. It checks live type identity, owners, numeric IDs and entity links; it never replaces the live registry or skips unknown callbacks. `-auditload` adds per-predicate timings and compares static applicability masks against the actual item, NPC and projectile predicates. Mutable predicates run live. Forge builds local typed factory assemblies for `-generatedregistration` in fixed mode. Rebuild fixed packs after upgrading Flashpoint. Keep the generated `.factories` and all diagnostic files private.
+
 ## Optional engine precompilation
 
 Use `pwsh -NoProfile -File .\Build.ps1 -Crossgen2 'D:\Tools\crossgen2.exe'` with the Windows x64 Microsoft.NETCore.App.Crossgen2.win-x64 8.0.0 tool. This experimental build precompiles the patched engine, Flashpoint helper, FNA, ReLogic and MonoMod.Utils, not reloadable mod assemblies. Run the normal build again to return to managed images. Run Forge after rebuilding the client.

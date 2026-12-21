@@ -41,19 +41,20 @@ public static class Loading
             StartupCache.Start(files);
         }
 
-        // Let tML initialize its process-wide redirects before any concurrent loads.
-        // Do not reorder a forward reference, or run the debugger's dump path concurrently.
+        // Only publish a completed command buffer, in original mod order.
+        var prepared = new (Assembly Assembly, Candidates Metadata)[contexts.Count];
         void Prepare(int index)
         {
             token.ThrowIfCancellationRequested();
             var context = contexts[index];
             Load.CreateDelegate<Action>(context)();
             var assembly = CodeOf(context);
-            Metadata.Add(assembly, new Candidates(assembly, context));
+            prepared[index] = (assembly, new Candidates(assembly, context));
             AssetIndex.For(FileOf(context));
         }
         if (Debugger.IsAttached || Terraria.Program.LaunchParameters.ContainsKey("-dumpasm")) {
             Prepare(start);
+            Metadata.Add(prepared[start].Assembly, prepared[start].Metadata);
             if (next == contexts.Count) FixedPack.ReleasePins();
             return;
         }
@@ -65,6 +66,8 @@ public static class Loading
             for (int i = start; i < contexts.Count; i++)
                 parents[i] = Parents(contexts[i]).Select(p => order[p]).ToArray();
             Schedule(parents, start, Prepare, token);
+            token.ThrowIfCancellationRequested();
+            foreach (var command in prepared) Metadata.Add(command.Assembly, command.Metadata);
         }
         finally { FixedPack.ReleasePins(); }
     }
@@ -164,6 +167,9 @@ public static class Loading
     public static void Clear()
     {
         ItemTemplates.Finish();
+        Replay.Clear();
+        GlobalPlan.Finish();
+        Ingredients.Clear();
         ContentDatabase.Finish();
         StartupCache.Reset();
         English.Clear();

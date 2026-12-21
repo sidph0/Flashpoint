@@ -47,6 +47,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
 $sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan','CriticalPath','ContentDatabase','Presentation','Snapshot') { "$PSScriptRoot\$name.cs" }
+$sources += foreach ($name in 'Replay','FactoryCompiler','GlobalPlan','Ingredients') { "$PSScriptRoot\$name.cs" }
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -470,6 +471,13 @@ try {
     $il.InsertBefore($next, $il.Create([OpCodes]::Stfld, $counter))
 
     $mod = $engine.GetType('Terraria.ModLoader.Mod')
+    $add = One ($mod.Methods | Where-Object { $_.Name -eq 'AddContent' -and $_.Parameters.Count -eq 1 })
+    $il = $add.Body.GetILProcessor()
+    $registered = One ($add.Body.Instructions | Where-Object { $_.Operand -like '*ContentInstance::Register(*' })
+    $next = $registered.Next
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_1))
+    $il.InsertBefore($next, $il.Create([OpCodes]::Call, (Hook Added Replay)))
     $autoload = One ($mod.Methods | Where-Object Name -eq Autoload)
     # Move each icon's original read, validation and fallback into its first UI use.
     foreach ($size in 'ModIcon','SmallModIcon') {
@@ -589,6 +597,20 @@ try {
         $il.InsertBefore($next, $call)
     }
 
+    # Keep tML's before/after lookup lifecycle, pool and UpdateGlobalTypeData
+    # delegate. Only replace the inner four passes in a validated fixed client.
+    $global = $engine.GetType('Terraria.ModLoader.Core.GlobalLoaderUtils`2')
+    $before = One ($global.Methods | Where-Object { $_.Name -eq 'SetDefaultsBeforeLookupsAreBuilt' -and $_.Parameters.Count -eq 4 })
+    $generic = [GenericInstanceMethod]::new((Hook Initialize GlobalPlan))
+    foreach ($arg in $global.GenericParameters) { $generic.GenericArguments.Add($arg) }
+    $il = $before.Body.GetILProcessor()
+    $first = $before.Body.Instructions[0]
+    foreach ($arg in $before.Parameters) { $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg, $arg)) }
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldind_Ref))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, $generic))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
+
     # Replace only literal stores inside the vanilla dispatch. Variant selection,
     # mod callbacks and all other surrounding Item.SetDefaults logic stay live.
     $item = $engine.GetType('Terraria.Item')
@@ -643,6 +665,29 @@ try {
         $il.InsertBefore($first, $il.Create([OpCodes]::Call, $page))
     }
     $recipe = $engine.GetType('Terraria.Recipe')
+    $material = One ($recipe.Methods | Where-Object Name -eq UpdateWhichItemsAreMaterials)
+    $il = $material.Body.GetILProcessor()
+    $first = $material.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook ApplyMaterials Ingredients)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
+    $ingredients = One ($recipe.Methods | Where-Object Name -eq CreateRequiredItemQuickLookups)
+    $il = $ingredients.Body.GetILProcessor()
+    $first = $ingredients.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook Prepare Ingredients)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Pop))
+    $groups = (One ($ingredients.Body.Instructions | Where-Object { $_.Operand.Name -eq 'acceptedGroups' })).Previous
+    $output = One ($ingredients.Body.Instructions | Where-Object Offset -eq 0xc0)
+    $field = One ($ingredients.Body.Instructions | Where-Object Offset -eq 0x49)
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Ldloc_0))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Call, (Hook Ready Ingredients)))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Brfalse_S, $groups))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Ldloca_S, $ingredients.Body.Variables[5]))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Ldloc_0))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Ldloc_2))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Call, (Hook Resolve Ingredients)))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Stfld, $field.Operand))
+    $il.InsertBefore($groups, $il.Create([OpCodes]::Br, $output))
     $materials = One ($recipe.Methods | Where-Object Name -eq UpdateMaterialFieldForAllRecipes)
     $sampleFix = One ($engine.GetType('Terraria.ID.ContentSamples').Methods | Where-Object Name -eq FixItemsAfterRecipesAreAdded)
     foreach ($method in $materials, $sampleFix) {
@@ -696,6 +741,7 @@ try {
     $il.InsertAfter($prepared.Next, $il.Create([OpCodes]::Call, (Hook Predict StartupCache)))
     $il = $load.Body.GetILProcessor()
     $il.InsertBefore($load.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook CheckLoaded FixedPack)))
+    $il.InsertBefore($load.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook Begin Replay)))
     $beforeSamples = One ($load.Body.Instructions | Where-Object { $_.Operand -like '*ContentSamples::Initialize()' })
     $il.InsertBefore($beforeSamples, $il.Create([OpCodes]::Call, (Hook Begin ItemTemplates)))
     # The final ret is a leave target. Replace it so every successful load seals the cache.
@@ -758,9 +804,8 @@ try {
     $create.Previous.Previous.OpCode = [OpCodes]::Nop
     $create.OpCode = [OpCodes]::Call
     $create.Operand = Hook Archive Startup
-    $findMods = One ($organizer.Methods | Where-Object Name -eq FindMods)
-    $il = $findMods.Body.GetILProcessor()
-    $il.InsertBefore($findMods.Body.Instructions[0], $il.Create([OpCodes]::Call, (Hook EndDiscovery Startup)))
+    # Consume headers as they become ready. EndChecks joins outstanding work
+    # after mod selection; FindMods need not wait for unrelated local archives.
 
     # Scope reuse to a single call to the startup notification chain, never to a join.
     $menu = One ($main.Methods | Where-Object Name -eq DrawMenu)

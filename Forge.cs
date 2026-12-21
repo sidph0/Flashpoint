@@ -84,7 +84,10 @@ public static class Forge
                 if ((flags & 4) != 0) direct?.Add(types[i]);
             }
             if (map.Count != 0) Hooks.Add(assembly, map);
-            if (direct != null) Registrar.Prepare(assembly, direct);
+            if (direct != null) {
+                if (FixedPack.Active()) FactoryCompiler.Bind(assembly, direct);
+                else Registrar.Prepare(assembly, direct);
+            }
         }
         return data;
     }

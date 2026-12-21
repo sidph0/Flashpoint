@@ -50,6 +50,8 @@ public static class Startup
 
     public static void EndChecks()
     {
+        if (discovery == null) return;
+        EndDiscovery();
         if (verification == null) return;
         try { verification.GetAwaiter().GetResult(); }
         finally {
@@ -85,6 +87,7 @@ public static class Startup
     {
         if (Main.dedServ || discovery != null) return;
         StartupCache.BeginRead();
+        FixedPack.PrepareEarly();
         string folder = ModLoader.ModPath;
         discovery = Task.Run(() => {
             try {
@@ -146,6 +149,7 @@ public static class Startup
         catch (Exception e) when (e.GetType() == typeof(Exception)) {
             FastLoad.Mark("Malformed early header; normal discovery remains authoritative");
         }
+        discovery = null;
         Headers.Clear();
         FastLoad.Mark($"Reused {reused} local archive indexes during graphics startup");
     }

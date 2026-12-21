@@ -188,6 +188,9 @@ public sealed class StartupCache
         Reset();
         if (cache == null) return;
         ItemTemplates.Finish();
+        Replay.Finish(cache);
+        GlobalPlan.Finish();
+        Ingredients.Clear();
         ContentDatabase.Finish();
         if (FixedPack.Active() && !Terraria.Main.dedServ && Array.IndexOf(Environment.GetCommandLineArgs(), "-auditload") >= 0) {
             var page = Terraria.Main.BestiaryUI;

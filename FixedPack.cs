@@ -15,7 +15,7 @@ using Terraria.ModLoader.Core;
 
 public static class FixedPack
 {
-    private sealed record Image(string Archive, long Length, string Native);
+    private sealed record Image(string Archive, long Length, string Native, string Factories);
     private sealed record Pack(string Engine, Dictionary<string, Image> Images);
     private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "FixedPacks");
     private static readonly bool Enabled = Array.IndexOf(Environment.GetCommandLineArgs(), "-fixed") >= 0 &&
@@ -69,7 +69,7 @@ public static class FixedPack
                 using var opened = file.Open();
                 byte[] bytes = file.GetModAssembly();
                 File.WriteAllBytes(ImagePath(input, name), bytes);
-                images.Add(name, new Image(Convert.ToHexString(file.Hash), bytes.LongLength, null));
+                images.Add(name, new Image(Convert.ToHexString(file.Hash), bytes.LongLength, null, null));
             }
             var client = Path.GetDirectoryName(typeof(Mod).Assembly.Location);
             var refs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -94,12 +94,16 @@ public static class FixedPack
                 job.WaitForExit();
                 if (job.ExitCode != 0) throw new InvalidOperationException($"Crossgen2 failed for {name}");
                 using var file = File.OpenRead(output);
-                outputs[i] = images[name] with { Native = Hash(file) };
+                string factories = original + ".factories";
+                FactoryCompiler.Write(original, factories);
+                using var built = File.OpenRead(factories);
+                outputs[i] = images[name] with { Native = Hash(file), Factories = Hash(built) };
             });
             for (int i = 0; i < names.Length; i++) {
                 var name = names[i];
                 images[name] = outputs[i];
                 File.Move(ImagePath(input, name) + ".r2r", ImagePath(dir, name), true);
+                File.Move(ImagePath(input, name) + ".factories", ImagePath(dir, name) + ".factories", true);
             }
             var manifest = Path.Combine(input, "pack.json");
             File.WriteAllText(manifest, JsonSerializer.Serialize(new Pack(Engine, images)));
@@ -109,15 +113,28 @@ public static class FixedPack
         finally { Directory.Delete(input, true); }
     }
 
-    public static void Begin(TmodFile[] files)
+    private static Task<Pack> prepared;
+    public static void PrepareEarly()
     {
-        if (!Enabled) return;
+        if (Enabled && prepared == null) prepared = Task.Run(ReadPack);
+    }
+
+    private static Pack ReadPack()
+    {
         var args = Environment.GetCommandLineArgs();
         int index = Array.IndexOf(args, "-profile");
         if (index < 0 || index + 1 >= args.Length) throw new InvalidOperationException("Use -fixed with a prepared -profile.");
         folder = DirectoryFor(args[index + 1]);
         string path = Path.Combine(folder, "pack.json");
         var pack = File.Exists(path) ? JsonSerializer.Deserialize<Pack>(File.ReadAllText(path)) : null;
+        return pack;
+    }
+
+    public static void Begin(TmodFile[] files)
+    {
+        if (!Enabled) return;
+        var pack = prepared == null ? ReadPack() : prepared.GetAwaiter().GetResult();
+        prepared = null;
         if (pack?.Engine != Engine || pack.Images.Count != files.Length || files.Any(file =>
             !pack.Images.TryGetValue(file.Name, out var image) || image.Archive != Convert.ToHexString(file.Hash)))
             throw new InvalidOperationException("Fixed pack missing or changed. Close Flashpoint and run Forge with -Fixed, or start without -fixed.");
@@ -131,6 +148,18 @@ public static class FixedPack
         }
         finally { if (active == null) ReleasePins(); }
         FastLoad.Mark($"Fixed pack validated: {files.Length} archives");
+    }
+
+    internal static Stream OpenFactories(Assembly mod)
+    {
+        var name = AssemblyLoadContext.GetLoadContext(mod).Name;
+        var file = File.OpenRead(ImagePath(folder, name) + ".factories");
+        try {
+            if (Hash(file) != active.Images[name].Factories) throw new InvalidDataException("Changed registration assembly");
+            file.Position = 0;
+            return file;
+        }
+        catch { file.Dispose(); throw; }
     }
 
     public static void ReleasePins()

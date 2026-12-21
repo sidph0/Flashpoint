@@ -15,9 +15,12 @@ using Terraria.ModLoader.Core;
 public static class ContentDatabase
 {
     private readonly record struct Store(FieldInfo Field, object Value);
-    private sealed record Defaults(MethodInfo Method, Store[] Stores);
+    private sealed record Defaults(MethodInfo Method, Store[] Stores, bool Price);
+    private static readonly MethodInfo Buy = typeof(Item).GetMethod(nameof(Item.buyPrice));
+    private static readonly MethodInfo Sell = typeof(Item).GetMethod(nameof(Item.sellPrice));
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, Defaults> Rows = new();
     private static int items, npcs, projectiles;
+    internal static bool HasProgram(Type type) => Rows.ContainsKey(type);
     private static volatile bool active;
     // GetDetourInfo creates a trampoline even for methods without hooks. Check
     // the pinned runtime's existing states without creating thousands of them.
@@ -43,6 +46,44 @@ public static class ContentDatabase
         }
     }
 
+    // Fold only a closed integer stack. Ignore arbitrary calls, static field
+    // reads, conversions with overflow checks, and branches. The two vanilla
+    // price helpers use unchecked integer arithmetic in this pinned release.
+    public static bool Evaluate(IList<Instruction> code, ref int offset, out int value, out bool price)
+    {
+        value = 0;
+        price = false;
+        Span<int> stack = stackalloc int[8];
+        int top = 0;
+        for (; offset < code.Count; offset++) {
+            var op = code[offset];
+            if (op.OpCode == OpCodes.Stfld) {
+                if (top != 1) return false;
+                value = stack[0];
+                return true;
+            }
+            if (op.OpCode != OpCodes.Ldc_R4 && Literal(op, out int number)) {
+                if (top == stack.Length) return false;
+                stack[top++] = number;
+            }
+            else if (op.OpCode == OpCodes.Call && op.Operand is MethodReference helper && helper.DeclaringType.FullName == "Terraria.Item" &&
+                helper.DeclaringType.Scope.Name == typeof(Item).Assembly.GetName().Name && helper.Name is "buyPrice" or "sellPrice" &&
+                helper.Parameters.Count == 4 && top >= 4) {
+                price = true;
+                top -= 4;
+                int coins = unchecked(stack[top] * 1000000 + stack[top+1] * 10000 + stack[top+2] * 100 + stack[top+3]);
+                stack[top++] = helper.Name == "sellPrice" ? unchecked(coins * 5) : coins;
+            }
+            else if (top >= 2 && op.OpCode.Code is Code.Add or Code.Sub or Code.Mul) {
+                int b = stack[--top];
+                ref int a = ref stack[top - 1];
+                a = unchecked(op.OpCode.Code == Code.Add ? a + b : op.OpCode.Code == Code.Sub ? a - b : a * b);
+            }
+            else return false;
+        }
+        return false;
+    }
+
     internal static void Compile(ModuleDefinition mod, TmodFile file, byte[] key)
     {
         using var stream = new MemoryStream();
@@ -54,22 +95,33 @@ public static class ContentDatabase
                 if (method.Name != "SetDefaults" || !method.IsVirtual || method.IsNewSlot || method.HasParameters ||
                     !method.HasBody || method.Body.HasExceptionHandlers || method.IsSynchronized) continue;
                 var il = method.Body.Instructions;
-                if (il.Count < 5 || il.Count % 4 != 1 || il[^1].OpCode != OpCodes.Ret) continue;
+                if (il.Count < 5 || il[^1].OpCode != OpCodes.Ret) continue;
                 var row = new List<(int Field, int Value)>();
-                for (int i = 0; i < il.Count - 1; i += 4) {
+                int i = 0;
+                bool usesPrice = false;
+                for (; i + 3 < il.Count; i++) {
                     if (il[i].OpCode != OpCodes.Ldarg_0 || il[i + 1].OpCode != OpCodes.Call ||
                         il[i + 1].Operand is not MethodReference getter || getter.Name != "get_" + entity.Name ||
-                        getter.DeclaringType.FullName != type.BaseType.FullName || !Literal(il[i + 2], out int value) ||
-                        il[i + 3].OpCode != OpCodes.Stfld || il[i + 3].Operand is not FieldReference dest) break;
+                        getter.DeclaringType.FullName != type.BaseType.FullName) break;
+                    i += 2;
+                    bool floating = il[i].OpCode == OpCodes.Ldc_R4;
+                    int value;
+                    if (floating) { Literal(il[i++], out value); }
+                    else {
+                        if (!Evaluate(il, ref i, out value, out bool price)) break;
+                        usesPrice |= price;
+                    }
+                    if (il[i].OpCode != OpCodes.Stfld || il[i].Operand is not FieldReference dest) break;
                     var field = entity.GetField(dest.Name, BindingFlags.Public | BindingFlags.Instance);
                     if (field == null || field.IsInitOnly || field.DeclaringType.FullName != dest.DeclaringType.FullName ||
-                        (il[i + 2].OpCode == OpCodes.Ldc_R4 ? field.FieldType != typeof(float) :
+                        (floating ? field.FieldType != typeof(float) :
                             field.FieldType != typeof(int) && (field.FieldType != typeof(bool) || value is not (0 or 1)))) break;
                     if (row.Exists(x => x.Field == field.MetadataToken)) break;
                     row.Add((field.MetadataToken, value));
                 }
-                if (row.Count * 4 + 1 != il.Count) continue;
+                if (i != il.Count - 1 || row.Count == 0 || il[i-1].OpCode != OpCodes.Stfld) continue;
                 writer.Write(method.MetadataToken.ToInt32());
+                writer.Write(usesPrice);
                 writer.Write(row.Count);
                 foreach (var store in row) { writer.Write(store.Field); writer.Write(store.Value); }
             }
@@ -88,6 +140,7 @@ public static class ContentDatabase
             var method = (MethodInfo)mod.ManifestModule.ResolveMethod(reader.ReadInt32());
             Type type = method.DeclaringType;
             Type entity = EntityType(type.BaseType.FullName);
+            bool price = reader.ReadBoolean();
             int count = reader.ReadInt32();
             if (method.Name != "SetDefaults" || entity == null || count <= 0 || count > (data.Length - reader.BaseStream.Position) / 8)
                 throw new InvalidDataException("Invalid default snapshot");
@@ -100,14 +153,15 @@ public static class ContentDatabase
                     field.FieldType == typeof(bool) ? (object)(value != 0) : value;
                 stores[i] = new Store(field, literal);
             }
-            Rows.TryAdd(type, new Defaults(method, stores));
+            Rows.TryAdd(type, new Defaults(method, stores, price));
         }
     }
 
     public static bool Restore(ModType mod, Entity entity)
     {
         if (!active || !Rows.TryGetValue(mod.GetType(), out var row) ||
-            Detours.Contains(MonoMod.Core.Platforms.PlatformTriple.Current.GetIdentifiable(row.Method))) return false;
+            Detours.Contains(MonoMod.Core.Platforms.PlatformTriple.Current.GetIdentifiable(row.Method)) ||
+            row.Price && (Detours.Contains(Buy) || Detours.Contains(Sell))) return false;
         if (entity is Item) items++;
         else if (entity is NPC) npcs++;
         else projectiles++;

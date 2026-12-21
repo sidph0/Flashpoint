@@ -44,6 +44,8 @@ solutions/Release/
 /JitPlans/
 /StartupCache/
 /FixedPacks/
+/entities.local.bin
+*.factories
 /ModConfigs/
 /Mods/
 /Players/
