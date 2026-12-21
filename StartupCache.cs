@@ -20,6 +20,7 @@ public sealed class StartupCache
     private readonly ConcurrentDictionary<long, ArraySegment<byte>> images = new();
     private int bytes, hits, indexes, dirty;
     internal readonly AssetPrediction Prediction;
+    public HookPreparation Hooks { get; private set; }
     public static void Predict(Terraria.ModLoader.Mod mod)
     {
         var cache = Current;
@@ -35,8 +36,14 @@ public sealed class StartupCache
     {
         Registrar.Reset();
         Current = new StartupCache(Root, files, offline);
+        if (!offline) Current.Hooks = new HookPreparation(Current);
     }
-    public static void Reset() => Current = null;
+    public static void Reset()
+    {
+        var cache = Current;
+        Current = null;
+        cache?.Hooks?.Dispose();
+    }
 
     public StartupCache(string folder, TmodFile[] files, bool offline = false)
     {
@@ -169,6 +176,7 @@ public sealed class StartupCache
         var cache = Current;
         Reset();
         if (cache == null) return;
+        cache.Hooks?.Finish(cache);
         cache.Prediction?.Finish(cache, cache.ids);
         FastLoad.Mark($"MonoMod IL batches: {HookBatch.Count}");
         if (cache.dirty != 0) {

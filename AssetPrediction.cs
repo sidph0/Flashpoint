@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
 using System.IO;
 using Microsoft.Xna.Framework.Graphics;
 using ReLogic.Content;
@@ -17,6 +19,27 @@ public sealed class AssetPrediction
     private readonly HashSet<(int, string)> observed = new();
     private readonly HashSet<long> queued = new();
     private int bytes;
+
+    // The loading screen normally drains uploads only once per frame. Wake it
+    // immediately for bursts of synchronous requests, within tML's 15 ms budget.
+    private static readonly AutoResetEvent Pending = new(false);
+    private static long lastWait;
+    public static void Waiting() => Interlocked.Exchange(ref lastWait, Stopwatch.GetTimestamp());
+    public static void UploadQueued()
+    {
+        if (StartupCache.Current != null) Pending.Set();
+    }
+
+    public static bool WaitForUpload(Func<bool> transfer, Stopwatch frame)
+    {
+        if (transfer()) return true;
+        if (StartupCache.Current == null || Stopwatch.GetElapsedTime(Interlocked.Read(ref lastWait)).TotalMilliseconds > 32) return false;
+        int remaining = 15 - (int)frame.ElapsedMilliseconds;
+        if (remaining <= 0 || !Pending.WaitOne(remaining)) return false;
+        // A vanilla request can also be the dependency blocking the loader.
+        Terraria.Main.Assets?.TransferCompletedAssets();
+        return true;
+    }
 
     internal AssetPrediction(StartupCache cache)
     {

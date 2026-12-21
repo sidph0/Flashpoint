@@ -46,7 +46,7 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction') { "$PSScriptRoot\$name.cs" }
+$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','AssetPrediction','HookPreparation') { "$PSScriptRoot\$name.cs" }
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -146,6 +146,17 @@ try {
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldarg_0))
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc_0))
         $il.InsertBefore($next, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Requested)))))
+        # Signal after the continuation is visible, never run it on the worker.
+        $scheduler = $assets.GetType('ReLogic.Content.AssetRepository/ContinuationScheduler')
+        $enqueue = One ($scheduler.Methods | Where-Object Name -eq OnCompleted)
+        $queued = One ($enqueue.Body.Instructions | Where-Object { $_.Operand.Name -eq 'Enqueue' })
+        $il = $enqueue.Body.GetILProcessor()
+        $signal = $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq UploadQueued)))
+        $il.InsertAfter($queued, $il.Create([OpCodes]::Call, $signal))
+        $waiting = One ($assets.GetType('ReLogic.Content.AssetRepository').Methods | Where-Object Name -eq SafelyWaitForLoad)
+        $il = $waiting.Body.GetILProcessor()
+        $watch = One ($waiting.Body.Instructions | Where-Object { $_.Operand.Name -eq 'StartNew' })
+        $il.InsertAfter($watch, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Waiting)))))
         $assets.Write("$client\$relogic")
     } finally { $assets.Dispose() }
 
@@ -188,6 +199,14 @@ try {
         $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $previous))
         $il.InsertBefore($next, $il.Create([OpCodes]::Call, $event.Operand))
         $il.InsertBefore($next, $normal)
+        $rootNode = $rt.GetType('MonoMod.RuntimeDetour.DetourManager/RootManagedChainNode')
+        $prepare = One ($rootNode.Methods | Where-Object Name -eq PrepareDetour)
+        $clone = One ($prepare.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::.ctor(System.Reflection.MethodBase)' })
+        $generate = One ($prepare.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::Generate()' })
+        $clone.OpCode = [OpCodes]::Call
+        $clone.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Clone)))
+        $generate.OpCode = [OpCodes]::Call
+        $generate.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Generate)))
         $rt.Write("$client\$detour", [WriterParameters]@{WriteSymbols=$true})
     } finally { $rt.Dispose() }
 
@@ -431,6 +450,10 @@ try {
         throw 'Unexpected asset transfer layout'
     }
     $finishTransfer.OpCode = [OpCodes]::Ldloc_0
+    $pump = One ($content.Methods | Where-Object Name -eq TransferCompletedAssets)
+    $spin = One ($pump.Body.Instructions | Where-Object { $_.Operand -like '*SpinWait::SpinUntil(*' })
+    $spin.Previous.OpCode = [OpCodes]::Ldloc_0
+    $spin.Operand = Hook WaitForUpload AssetPrediction
     $callback = One ($content.Methods | Where-Object Name -eq LoadModContent)
     $invoke = One ($callback.Body.Instructions | Where-Object { $_.Operand -like '*System.Action*<Terraria.ModLoader.Mod>::Invoke*' })
     $invoke.OpCode = [OpCodes]::Call

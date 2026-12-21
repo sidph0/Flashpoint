@@ -354,6 +354,38 @@ static class Check
         Console.WriteLine("Verified combined IL generation, notifications, independent undo and rollback");
     }
 
+    static void CheckHookPreparation()
+    {
+        // Seed a private plan to deterministically exercise a cold-to-warm handoff.
+        var target = typeof(Terraria.Utils).GetMethod("ToDirectionInt", new[] { typeof(bool) });
+        var empty = Array.Empty<TmodFile>();
+        StartupCache.Start(empty);
+        var cache = StartupCache.Current;
+        var save = typeof(StartupCache).GetMethod("Save", BindingFlags.Instance | BindingFlags.NonPublic)
+            .CreateDelegate<SaveHint>(cache);
+        save("hooks", BitConverter.GetBytes(target.MetadataToken), null);
+        StartupCache.Reset();
+        StartupCache.Start(empty);
+        cache = StartupCache.Current;
+        cache.Hooks.Completion.GetAwaiter().GetResult();
+        using (var clone = HookPreparation.Clone(target)) {
+            var call = HookPreparation.Generate(clone).CreateDelegate<Func<bool, int>>();
+            if (cache.Hooks.Used != 1 || call(false) != -1 || call(true) != 1) throw new Exception("Incorrect warmed hook body");
+        }
+        using (var clone = HookPreparation.Clone(target)) {
+            if (cache.Hooks.Used != 1) throw new Exception("Mutable clone was shared between detours");
+        }
+        StartupCache.Finish();
+        StartupCache.Start(empty);
+        cache = StartupCache.Current;
+        cache.Hooks.Completion.GetAwaiter().GetResult();
+        using var next = HookPreparation.Clone(target);
+        if (cache.Hooks.Used != 1) throw new Exception("Used hook disappeared from the warm plan");
+        StartupCache.Reset();
+    }
+
+    private delegate void SaveHint(string name, ReadOnlySpan<byte> data, byte[] key);
+
     static void CheckTransfers()
     {
         AssetRepository.SetMainThread();
@@ -562,6 +594,7 @@ static class Check
             CheckArchive();
             CheckDaybreak();
             CheckHookBatch();
+            CheckHookPreparation();
             CheckTransfers();
             CheckStartupWork();
             await CheckPlans(log);
