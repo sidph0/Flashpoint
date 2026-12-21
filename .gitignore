@@ -37,3 +37,15 @@ solutions/tModLoader v*
 solutions/Release/
 **/msbuild.binlog
 /steam_build
+
+# Flashpoint: local game binaries, profiles, logs and private settings
+/Client/
+/.env
+/.env.*
+/*.log
+/*.dmp
+/*.tmod
+/*.key
+/*.pem
+/*.pfx
+/*.p12

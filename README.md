@@ -1,3 +1,14 @@
+# Flashpoint
+
+An experimental Windows launcher for the Steam release of tModLoader **2026.10.3.1**. Flashpoint builds a separate client from your installed files. It batches mod compilation, skips redundant method scans and adds startup timing to `Client/tModLoader-Logs/client.log`. It does not cache native code between launches.
+
+1. Install Terraria and the matching tModLoader release through Steam. Install PowerShell 7.3 or newer and an x64 .NET SDK (7.0.100 or newer).
+2. From the repository folder, run `pwsh -NoProfile -File .\Build.ps1`. For a different Steam library, add `-SteamPath 'D:\SteamLibrary\steamapps\common\tModLoader'`. The build checks the release and compares method selection with the original loader.
+3. Keep Steam open and run `Flashpoint.bat`. The executable files are separate, but the client uses your normal mods, settings, characters and worlds. Back up saves first. Do not run both clients at once. Launch tModLoader normally through Steam to switch back.
+
+Do not upload the `Client` folder, mods, saves, crash dumps or unredacted logs. For performance reports, share the `JITModsAsync`, `Mod Load Completed` and `[Flashpoint]` timings only. The build benchmark measures an isolated compilation pass, not full game startup.
+
+---
 # tModLoader, a Terraria modding API [![Build Status](https://travis-ci.org/tModLoader/tModLoader.svg?branch=master)](https://travis-ci.org/tModLoader/tModLoader) [![Discord](https://img.shields.io/discord/103110554649894912.svg?style=flat-square)](https://tmodloader.net/discord)
 
 tModLoader (TML) is an open-source, community-driven, modification and expansion of the Terraria game that makes it possible to make and play mods. TML expands your Terraria adventures with new content to explore created by the Terraria community! TML allows players to create and play Terraria mods and is designed in such a way so that you can play alone or together with friends, with one mod or with multiple mods: choose to play however you like! It is however required that all your friends also install TML if you want to play together; vanilla users can't play with TML users. Find the instructions below to learn how to install TML.
