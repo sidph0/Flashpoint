@@ -141,6 +141,7 @@ public static class Forge
                 ContentDatabase.Compile(mod, file, key);
                 Presentation.Compile(mod.Mvid, file, key);
                 AudioReplay.Compile(file, mod.Mvid, StartupCache.Current, key);
+                ResourcePlan.Compile(mod, file, key);
                 HookPlan.Compile(mod, engine, file, key);
             }
             foreach (var member in mod.GetMemberReferences()) {
@@ -217,6 +218,7 @@ public static class Forge
                 EnsureCode(context);
                 var asm = Loading.CodeOf(context);
                 Index(context, asm, AssemblyManager.GetLoadableTypes(asm), true);
+                PackPrograms.Compile(file, AssemblyManager.GetLoadableTypes(asm), key);
                 PackIndex.Build(context, file, key);
                 built++;
             } else reused++;

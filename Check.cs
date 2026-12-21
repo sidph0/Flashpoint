@@ -22,6 +22,75 @@ using log4net;
 using log4net.Appender;
 using log4net.Config;
 
+[Autoload(false)]
+public sealed class SampleTile : ModTile { }
+
+[Autoload(false)]
+public sealed class SamplePlaceable : ModItem
+{
+    public override void SetDefaults() => Item.DefaultToPlaceableTile(ModContent.TileType<SampleTile>(), 7);
+}
+
+[Autoload(false)]
+public sealed class SampleProjectile : ModProjectile
+{
+    public override void SetStaticDefaults() => Terraria.Main.projFrames[Type] = 9;
+}
+
+internal static class PackChecks
+{
+    private static Terraria.Recipe Empty() => (Terraria.Recipe)Activator.CreateInstance(typeof(Terraria.Recipe),
+        BindingFlags.Instance | BindingFlags.NonPublic, null, new object[] { null }, null);
+    internal static void Run()
+    {
+        const BindingFlags hidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var assembly = typeof(PackChecks).Assembly;
+        var path = assembly.Location + ".programs";
+        typeof(Registrar).Assembly.GetType("FactoryCompiler").GetMethod("Write", hidden).Invoke(null, new object[] { assembly.Location, path });
+        var programs = AssemblyLoadContext.Default.LoadFromAssemblyPath(path).GetType("Flashpoint.Constructors", true);
+        void Apply(ModType content, string name) {
+            var method = content.GetType().GetMethod(name);
+            programs.GetMethod("Apply" + method.MetadataToken).CreateDelegate<Action<ModType>>()(content);
+        }
+        var init = typeof(ModType).GetMethod("InitTemplateInstance", BindingFlags.Instance | BindingFlags.NonPublic);
+        var item = new SamplePlaceable();
+        init.Invoke(item, null);
+        item.SetDefaults();
+        var expected = (item.Item.createTile, item.Item.placeStyle, item.Item.useTime);
+        item.Item.createTile = item.Item.placeStyle = item.Item.useTime = -1;
+        Apply(item, nameof(item.SetDefaults));
+        if ((item.Item.createTile, item.Item.placeStyle, item.Item.useTime) != expected) throw new Exception("Placeable defaults differ");
+        var projectile = new SampleProjectile();
+        init.Invoke(projectile, null);
+        int old = Terraria.Main.projFrames[projectile.Type];
+        try {
+            projectile.SetStaticDefaults();
+            int frames = Terraria.Main.projFrames[projectile.Type];
+            Terraria.Main.projFrames[projectile.Type] = 0;
+            Apply(projectile, nameof(projectile.SetStaticDefaults));
+            if (Terraria.Main.projFrames[projectile.Type] != frames) throw new Exception("Projectile frames differ");
+        }
+        finally { Terraria.Main.projFrames[projectile.Type] = old; }
+        var recipes = new[] { Empty(), Empty(), Empty(), Empty() };
+        var inputs = new Dictionary<int, List<Terraria.Recipe>> {
+            [7] = new() { recipes[3], recipes[0], recipes[1] },
+            [42] = new() { recipes[2], recipes[1] }
+        };
+        var tiles = new Dictionary<int, List<Terraria.Recipe>> { [4] = new() { recipes[1] } };
+        StartupCache.Start(Array.Empty<TmodFile>(), offline: true);
+        if (StoragePlan.Restore(recipes, new(), new(), true)) throw new Exception("Unexpected graph on first launch");
+        StoragePlan.Capture(recipes, inputs, tiles);
+        var current = new[] { Empty(), Empty(), Empty(), Empty() };
+        inputs.Clear(); tiles.Clear();
+        if (!StoragePlan.Restore(current, inputs, tiles, true) || !inputs[7].SequenceEqual(new[] { current[3], current[0], current[1] }) ||
+            tiles[4].Single() != current[1]) throw new Exception("Graph lost order or retained old instances");
+        current[1].requiredTile.Add(10);
+        if (StoragePlan.Restore(current, new(), new(), true)) throw new Exception("Stale tile graph reused");
+        StartupCache.Reset();
+        Console.WriteLine("Verified Magic Storage edge rebinding, ordering and invalidation");
+    }
+}
+
 public sealed class GeneratedContent : ILoadable
 {
     public static int Created, Loaded;
@@ -855,6 +924,7 @@ static class Check
             CheckDaybreak();
             CheckHookBatch();
             CheckHookPreparation();
+            PackChecks.Run();
             CheckTransfers();
             CheckStartupWork();
             await CheckPlans(log);

@@ -34,6 +34,7 @@ public sealed class StartupCache
         AssetIndex.Bind(mod.RootContentSource, file);
         Presentation.Prepare(mod);
         AudioReplay.Bind(mod, file, cache);
+        ResourcePlan.Bind(mod, file, cache);
         cache.Prediction.Prepare(mod, file, cache.ids[file]);
     }
     public int TextureHits => hits;

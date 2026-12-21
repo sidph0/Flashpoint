@@ -132,6 +132,7 @@ public static class ContentDatabase
     internal static void Bind(Assembly mod, TmodFile file, byte[] key)
     {
         if (!FixedPack.Active()) return;
+        PackPrograms.Bind(mod, file, key);
         var data = StartupCache.Current.Read(Forge.Slot(file) + ".defaults", 8 << 20, key);
         if (data == null || data.Length == 0) return;
         active = true;
@@ -159,6 +160,7 @@ public static class ContentDatabase
 
     public static bool Restore(ModType mod, Entity entity)
     {
+        if (mod is ModItem && active && PackPrograms.TryDefaults(mod)) return true;
         if (!active || !Rows.TryGetValue(mod.GetType(), out var row) ||
             Detours.Contains(MonoMod.Core.Platforms.PlatformTriple.Current.GetIdentifiable(row.Method)) ||
             row.Price && (Detours.Contains(Buy) || Detours.Contains(Sell))) return false;
@@ -176,6 +178,7 @@ public static class ContentDatabase
 
     public static void Finish()
     {
+        PackPrograms.Finish();
         active = false;
         if (Rows.IsEmpty) return;
         FastLoad.Mark($"Snapshot defaults: {Rows.Count} types; restored {items} items, {npcs} NPCs, {projectiles} projectiles");

@@ -32,15 +32,20 @@ internal static class FactoryCompiler
             il.Emit(OpCodes.Ret);
             owner.Methods.Add(factory);
         }
+        PackPrograms.Emit(mod, owner);
         code.Write(output);
     }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Assembly, Type> Factories = new();
+    internal static Type Helpers(Assembly mod) => Factories.GetValue(mod, static assembly => {
+        using var input = FixedPack.OpenFactories(assembly);
+        return AssemblyLoadContext.GetLoadContext(assembly).LoadFromStream(input).GetType("Flashpoint.Constructors", true);
+    });
 
     internal static void Bind(Assembly mod, List<Type> types)
     {
         if (types.Count == 0) return;
-        using var input = FixedPack.OpenFactories(mod);
-        if (input == null) return;
-        var factory = AssemblyLoadContext.GetLoadContext(mod).LoadFromStream(input).GetType("Flashpoint.Constructors", true);
+        var factory = Helpers(mod);
         foreach (var type in types) {
             if (!type.IsPublic) continue;
             var create = factory.GetMethod("Create" + type.MetadataToken, BindingFlags.Public | BindingFlags.Static);

@@ -20,7 +20,10 @@ public static class AudioReplay
     private static readonly Dictionary<int, double> durations = new();
     private static Hook dialogue;
     private static int hits;
-    private static System.Threading.Tasks.Task<byte[]> ambience;
+    private static readonly string[] Loops = { Ambience, "Assets/Sounds/Custom/Avatar/ElectricityAmbience.ogg",
+        "Assets/Sounds/Custom/Avatar/RiftAmbientLoop.ogg", "Assets/Sounds/Custom/Avatar/SuctionLoop.ogg" };
+    private static readonly System.Threading.Tasks.Task<byte[]>[] pcmReads = new System.Threading.Tasks.Task<byte[]>[Loops.Length];
+    private static string Slot(int index) => index == 0 ? "avatar.pcm" : $"avatar-{index}.pcm";
     private static readonly bool Audit = Array.IndexOf(Environment.GetCommandLineArgs(), "-auditload") >= 0;
     private const int MaxPcm = 64 << 20;
 
@@ -42,10 +45,13 @@ public static class AudioReplay
 
     internal static void Compile(TmodFile file, Guid version, StartupCache cache, byte[] key)
     {
-        if (version == Presentation.Wrath && file.HasFile(Ambience) && cache.Read("avatar.pcm", MaxPcm + 8, key) == null) {
-            using var stream = file.GetStream(Ambience, true);
-            var pcm = Decode(stream);
-            if (pcm != null) cache.Save("avatar.pcm", pcm, key);
+        if (version == Presentation.Wrath) {
+            for (int i = 0; i < Loops.Length; i++) {
+                if (!file.HasFile(Loops[i]) || cache.Read(Slot(i), MaxPcm + 8, key) != null) continue;
+                using var stream = file.GetStream(Loops[i], true);
+                var pcm = Decode(stream);
+                if (pcm != null) cache.Save(Slot(i), pcm, key);
+            }
         }
         if (version != Crossmod || cache.Read("voice.lengths", 1 << 20, key) != null) return;
         using var table = new MemoryStream();
@@ -101,12 +107,11 @@ public static class AudioReplay
         var version = mod.Code.ManifestModule.ModuleVersionId;
         if (version == Presentation.Wrath) {
             var key = Forge.Key(file);
-            ambience = System.Threading.Tasks.Task.Run(() => cache.Read("avatar.pcm", MaxPcm + 8, key));
-            // These loops are loaded synchronously by AvatarOfEmptiness during
-            // SetStaticDefaults. Use the normal asset source, including overrides.
-            foreach (string loop in new[] { "ElectricityAmbience", "RiftAmbientLoop", "SuctionLoop" }) {
-                string path = "Assets/Sounds/Custom/Avatar/" + loop;
-                if (file.HasFile(path + ".ogg")) mod.Assets.Request<SoundEffect>(path, ReLogic.Content.AssetRequestMode.AsyncLoad);
+            for (int i = 0; i < Loops.Length; i++) {
+                if (!file.HasFile(Loops[i])) continue;
+                string slot = Slot(i);
+                pcmReads[i] = System.Threading.Tasks.Task.Run(() => cache.Read(slot, MaxPcm + 8, key));
+                if (i != 0) mod.Assets.Request<SoundEffect>(Loops[i][..^4], ReLogic.Content.AssetRequestMode.AsyncLoad);
             }
         }
         if (version != Crossmod) return;
@@ -132,8 +137,9 @@ public static class AudioReplay
 
     internal static Stream Track(TmodFile file, TmodFile.FileEntry entry, Stream stream)
     {
-        if ((file.Name == "NoxusBoss" && entry.Name == Ambience) ||
-            (file.Name == "FargowiltasCrossmod" && durations.Count != 0 && entry.Name.StartsWith(Voice, StringComparison.Ordinal)))
+        int loop = file.Name == "NoxusBoss" ? Array.IndexOf(Loops, entry.Name) : -1;
+        if (loop >= 0) requests.Add(stream, new Sound(file, loop));
+        else if (file.Name == "FargowiltasCrossmod" && durations.Count != 0 && entry.Name.StartsWith(Voice, StringComparison.Ordinal))
             requests.Add(stream, new Sound(file, entry.Offset));
         return stream;
     }
@@ -141,7 +147,7 @@ public static class AudioReplay
     public static SoundEffect Restore(Stream stream)
     {
         if (!requests.TryGetValue(stream, out var request) || request.File.Name != "NoxusBoss") return null;
-        var pcm = ambience?.GetAwaiter().GetResult();
+        var pcm = pcmReads[request.Offset]?.GetAwaiter().GetResult();
         if (pcm == null || pcm.Length <= 8) return null;
         int size = pcm.Length - 8;
         int rate = BitConverter.ToInt32(pcm, size), channels = BitConverter.ToInt32(pcm, size + 4);
@@ -155,7 +161,7 @@ public static class AudioReplay
 
     internal static void Finish()
     {
-        ambience = null;
+        Array.Clear(pcmReads);
         dialogue?.Dispose();
         dialogue = null;
         if (hits != 0) FastLoad.Mark($"Replayed {hits} dialogue durations");

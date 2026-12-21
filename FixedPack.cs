@@ -57,7 +57,12 @@ public static class FixedPack
 
     private static string Hash(Stream input) => Convert.ToHexString(SHA256.HashData(input));
     private static string Engine => typeof(Mod).Module.ModuleVersionId + ":" + typeof(FixedPack).Module.ModuleVersionId + ":" + Environment.Version;
-    private static string DirectoryFor(string profile) => Path.Combine(Root, "server-" + profile);
+    private static string DirectoryFor(string profile)
+    {
+        if (profile.Length is 0 or > 48 || !profile.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+            throw new ArgumentException("Invalid fixed pack profile.");
+        return Path.Combine(Root, "server-" + profile);
+    }
     private static string ImagePath(string dir, string name) => Path.Combine(dir, name + ".dll");
 
     public static void Prepare(string profile, string compiler, IReadOnlyDictionary<string, TmodFile> files)
@@ -115,13 +120,24 @@ public static class FixedPack
         finally { Directory.Delete(input, true); }
     }
 
-    private static Task<Pack> prepared;
+    private sealed class Prepared : IDisposable
+    {
+        internal readonly Pack Pack;
+        internal readonly Dictionary<string, FileStream> Handles = new(StringComparer.OrdinalIgnoreCase);
+        internal Prepared(Pack pack) => Pack = pack;
+        public void Dispose()
+        {
+            foreach (var pin in Handles.Values) pin.Dispose();
+            Handles.Clear();
+        }
+    }
+    private static Task<Prepared> prepared;
     public static void PrepareEarly()
     {
         if (Enabled && prepared == null) prepared = Task.Run(ReadPack);
     }
 
-    private static Pack ReadPack()
+    private static Prepared ReadPack()
     {
         var args = Environment.GetCommandLineArgs();
         int index = Array.IndexOf(args, "-profile");
@@ -129,26 +145,34 @@ public static class FixedPack
         folder = DirectoryFor(args[index + 1]);
         string path = Path.Combine(folder, "pack.json");
         var pack = File.Exists(path) ? JsonSerializer.Deserialize<Pack>(File.ReadAllText(path)) : null;
-        return pack;
+        if (pack?.Engine != Engine) throw new InvalidOperationException("Fixed pack missing or changed. Run Forge -Fixed again.");
+        var result = new Prepared(pack);
+        try {
+            // Read and pin in the splash window, before loading any executable
+            // code. The selected archive set is still checked on the loader thread.
+            foreach (var (name, image) in pack.Images) {
+                if (name.Length == 0 || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || result.Handles.ContainsKey(name))
+                    throw new InvalidDataException("Invalid fixed pack name");
+                var pin = File.OpenRead(ImagePath(folder, name));
+                result.Handles.Add(name, pin);
+                if (Hash(pin) != image.Native) throw new InvalidDataException("Fixed image changed. Rebuild the pack.");
+            }
+            return result;
+        }
+        catch { result.Dispose(); throw; }
     }
 
     public static void Begin(TmodFile[] files)
     {
         if (!Enabled) return;
-        var pack = prepared == null ? ReadPack() : prepared.GetAwaiter().GetResult();
-        prepared = null;
-        if (pack?.Engine != Engine || pack.Images.Count != files.Length || files.Any(file =>
+        using var staged = Interlocked.Exchange(ref prepared, null)?.GetAwaiter().GetResult() ?? ReadPack();
+        var pack = staged.Pack;
+        if (pack.Images.Count != files.Length || files.Any(file =>
             !pack.Images.TryGetValue(file.Name, out var image) || image.Archive != Convert.ToHexString(file.Hash)))
             throw new InvalidOperationException("Fixed pack missing or changed. Close Flashpoint and run Forge with -Fixed, or start without -fixed.");
-        try {
-            foreach (var file in files) {
-                var image = File.OpenRead(ImagePath(folder, file.Name));
-                Pins.Add(file.Name, image);
-                if (Hash(image) != pack.Images[file.Name].Native) throw new InvalidDataException("Fixed image changed. Rebuild the pack.");
-            }
-            active = pack;
-        }
-        finally { if (active == null) ReleasePins(); }
+        foreach (var file in files) Pins.Add(file.Name, staged.Handles[file.Name]);
+        staged.Handles.Clear();
+        active = pack;
         FastLoad.Mark($"Fixed pack validated: {files.Length} archives");
     }
 
@@ -166,6 +190,8 @@ public static class FixedPack
 
     public static void ReleasePins()
     {
+        var pending = Interlocked.Exchange(ref prepared, null);
+        if (pending != null) _ = pending.ContinueWith(job => job.Result.Dispose(), TaskContinuationOptions.OnlyOnRanToCompletion);
         foreach (var pin in Pins.Values) pin.Dispose();
         Pins.Clear();
     }
@@ -194,6 +220,7 @@ public static class FixedPack
         ReleasePins();
         if (Debugger.IsAttached || Program.LaunchParameters.ContainsKey("-dumpasm")) return;
         if (loaded != active.Images.Count) throw new InvalidDataException("Not all fixed-pack assemblies were loaded");
+        PackPrograms.Reserve();
         FastLoad.Mark($"Loaded {loaded} fixed-pack mod images");
     }
 }

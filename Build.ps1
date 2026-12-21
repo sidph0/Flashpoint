@@ -51,6 +51,7 @@ $sources += foreach ($name in 'Replay','FactoryCompiler','GlobalPlan','Ingredien
 $sources += "$PSScriptRoot\AudioReplay.cs", "$PSScriptRoot\FontPreparation.cs", "$PSScriptRoot\WorkshopPages.cs"
 $refs += "$steam\Libraries\steamworks.net.anycpu\2025.162.4\lib\net8.0\Steamworks.NET.dll"
 $refs += "$steam\Libraries\NVorbis\0.10.0.3\NVorbis.dll"
+$sources += "$PSScriptRoot\PackPrograms.cs", "$PSScriptRoot\ResourcePlan.cs", "$PSScriptRoot\StoragePlan.cs"
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -1015,6 +1016,28 @@ try {
     TimeCalls $splash @('PostContentLoadInitialize','Initialize_AlmostEverything')
     Mark $graphics $graphics.Body.Instructions[0] 'Graphics content initialization started'
     Mark $graphics $graphics.Body.Instructions[-1] 'Graphics content initialization returned'
+    # Keep the stock registration, side checks, lookup collision handling and hooks.
+    $lookup = One ($engine.GetType('Terraria.ModLoader.ModTypeLookup`1').Methods | Where-Object Name -eq Register)
+    $legacy = One ($lookup.Body.Instructions | Where-Object { $_.Operand.Name -eq 'GetLegacyNamesOfType' })
+    if ($legacy.Next.Operand.Name -ne 'ToArray') { throw 'Unexpected legacy name enumeration' }
+    $legacy.Operand = Hook Legacy PackPrograms
+    $legacy.Next.OpCode = [OpCodes]::Nop
+    $legacy.Next.Operand = $null
+    foreach ($type in 'ModItem','ModProjectile','ModNPC') {
+        $setup = One ($engine.GetType("Terraria.ModLoader.$type").Methods | Where-Object Name -eq SetupContent)
+        $static = One ($setup.Body.Instructions | Where-Object { $_.Operand.Name -eq 'SetStaticDefaults' })
+        $static.OpCode = [OpCodes]::Call
+        $static.Operand = Hook StaticDefaults PackPrograms
+    }
+    $checkItem = One ($engine.GetType('Terraria.Player').Methods | Where-Object Name -eq ItemCheck)
+    $il = $checkItem.Body.GetILProcessor()
+    $first = $checkItem.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook PlayerUpdate ResourcePlan)))
+    $biomes = One ($engine.GetType('Terraria.ModLoader.BiomeLoader').Methods | Where-Object Name -eq UpdateBiomes)
+    $enterBiome = One ($biomes.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OnEnter' })
+    $enterBiome.OpCode = [OpCodes]::Call
+    $enterBiome.Operand = Hook Biome ResourcePlan
     $engine.Write("$client\tModLoader.dll", [WriterParameters]@{WriteSymbols=$true})
 } finally {
     $helper.Dispose()

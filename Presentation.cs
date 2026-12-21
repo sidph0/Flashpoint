@@ -37,7 +37,8 @@ public static class Presentation
     private static bool flightReady;
     private static readonly bool Audit = Environment.GetCommandLineArgs().Contains("-auditload");
 
-    private static bool Original(Mod mod, string path) => mod.RootContentSource is TModContentSource &&
+    private static bool Original(Mod mod, string path) => mod.RootContentSource is TModContentSource && IsRootAsset(mod, path);
+    internal static bool IsRootAsset(Mod mod, string path) =>
         ReferenceEquals(Source(mod.Assets, path.Replace('/', Path.DirectorySeparatorChar)), mod.RootContentSource);
 
     // The pinned mod samples the alpha channel every eight pixels from the
@@ -167,6 +168,7 @@ public static class Presentation
         cursor.Emit(Mono.Cecil.Cil.OpCodes.Dup);
         cursor.EmitDelegate<Func<Recipe[], bool>>(recipes => new HashSet<Recipe>(recipes).Count == recipes.Length);
         cursor.Emit(Mono.Cecil.Cil.OpCodes.Stloc, unique);
+        StoragePlan.Install(il, unique);
         cursor.Goto(contains, MoveType.Before);
         cursor.Remove();
         cursor.Emit(Mono.Cecil.Cil.OpCodes.Ldloc, unique);
@@ -230,6 +232,7 @@ public static class Presentation
 
     public static void PredictBoss(NPC npc)
     {
+        ResourcePlan.Boss(npc);
         if (queued || wrath == null || npc.ModNPC?.Mod != wrath || Main.gameMenu) return;
         if (npc.ModNPC.Name is not ("AvatarRift" or "AvatarOfEmptiness")) return;
         queued = true;
@@ -299,6 +302,7 @@ public static class Presentation
     {
         foreach (var hook in hooks) hook.Dispose();
         hooks.Clear();
+        ResourcePlan.Clear();
         flight = null;
         wrath = null;
         queued = false;

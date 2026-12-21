@@ -49,7 +49,7 @@ public static class LoadProfile
     {
         try {
             inCallback = true;
-            if (Audit) Measure(load, mod);
+            if (Audit || FixedPack.Active() && mod.Name == "CalamityHunt") Measure(load, mod);
             else load(mod);
         }
         finally {
@@ -60,7 +60,7 @@ public static class LoadProfile
 
     private static void Measure(Action<Mod> load, Mod mod)
     {
-        var measurements = new Dictionary<string, (int Count, long Ticks)>();
+        var measurements = Audit ? new Dictionary<string, (int Count, long Ticks)>() : null;
         TimeSpan waits = TimeSpan.Zero;
         void Blocked(TimeSpan duration) => waits += duration;
         phases = measurements;
@@ -72,6 +72,8 @@ public static class LoadProfile
             phases = null;
         }
         var elapsed = Stopwatch.GetElapsedTime(start);
+        ResourcePlan.Record(mod, waits);
+        if (!Audit) return;
         if (elapsed.TotalMilliseconds >= 10 || waits.TotalMilliseconds >= 1) {
             var text = new StringBuilder($"{mod.Name}: content callback {elapsed.TotalMilliseconds:F1} ms; blocking asset waits {waits.TotalMilliseconds:F1} ms");
             foreach (var (label, value) in measurements)

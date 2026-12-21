@@ -19,6 +19,8 @@ public static class HookPlan
     private const string Capture = "CapturePreTruncateScreenPosition";
     private static readonly ConditionalWeakTable<Assembly, Plan> Plans = new();
     private sealed record Plan(MethodInfo Edit, MethodInfo Call, int Position);
+    private static readonly string[] Lighting = { "PreRenderPhase", "DoColors" };
+    private static readonly ConditionalWeakTable<Assembly, Plan[]> LightEdits = new();
 
     internal static void Compile(ModuleDefinition mod, ModuleDefinition engine, TmodFile file, byte[] key)
     {
@@ -39,6 +41,11 @@ public static class HookPlan
         writer.Write(edit.MetadataToken.ToInt32());
         writer.Write(capture.MetadataToken.ToInt32());
         writer.Write(position);
+        foreach (string name in Lighting) {
+            var body = engine.GetType("Terraria.Graphics.Light.LegacyLighting").Methods.Single(m => m.Name == name).Body.Instructions;
+            var start = body.First(i => i.MatchNewobj<System.Diagnostics.Stopwatch>());
+            writer.Write(body.IndexOf(start));
+        }
         StartupCache.Current.Save(Forge.Slot(file) + ".edit", data.ToArray(), key);
     }
 
@@ -49,9 +56,17 @@ public static class HookPlan
             return;
         }
         if (assembly.ManifestModule.ModuleVersionId != Version) return;
-        var bytes = StartupCache.Current.Read(Forge.Slot(file) + ".edit", 12, key);
-        if (bytes?.Length != 12) return;
+        var bytes = StartupCache.Current.Read(Forge.Slot(file) + ".edit", 20, key);
+        if (bytes?.Length != 20) return;
         const BindingFlags flags = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var memory = assembly.GetType("TempestHighFPSAndPerformance.MemoryOptimizationSystem", true);
+        var lights = new Plan[Lighting.Length];
+        for (int i = 0; i < Lighting.Length; i++) {
+            var patch = memory.GetMethod("Patch" + Lighting[i] + "Stopwatch", flags);
+            var shared = memory.GetMethod(i == 0 ? "GetSharedPreRenderStopwatch" : "GetSharedDoColorsStopwatch", flags);
+            lights[i] = new Plan(patch, shared, BitConverter.ToInt32(bytes, 12 + i * 4));
+        }
+        LightEdits.Add(assembly, lights);
         Type owner = assembly.GetType(Owner, true);
         var edit = owner.GetMethod(Edit, flags);
         var capture = owner.GetMethod(Capture, flags);
@@ -66,6 +81,24 @@ public static class HookPlan
     public static void Invoke(ILContext context, ILContext.Manipulator apply)
     {
         if (CalamityPlan.TryApply(context, apply)) return;
+        if (apply.Target == null && LightEdits.TryGetValue(apply.Method.Module.Assembly, out var lights) &&
+            lights.FirstOrDefault(entry => entry.Edit == apply.Method) is { } light &&
+            apply.GetInvocationList().Length == 1 && !PackPrograms.Hooked(light.Edit)) {
+            context.Invoke(il => {
+                // Relocations from preceding hooks must not change first-match semantics.
+                for (int i = 0; i <= light.Position && i < il.Instrs.Count; i++) {
+                    var op = il.Instrs[i];
+                    if (!op.MatchNewobj<System.Diagnostics.Stopwatch>()) continue;
+                    if (i != light.Position) break;
+                    op.OpCode = OpCodes.Call;
+                    op.Operand = il.Import(light.Call);
+                    FastLoad.Mark($"Linked lighting: {light.Edit.Name} at {i}");
+                    return;
+                }
+                apply(il);
+            });
+            return;
+        }
         if (apply.Target != null || !Plans.TryGetValue(apply.Method.Module.Assembly, out var plan) ||
             apply.Method != plan.Edit || apply.GetInvocationList().Length != 1) {
             context.Invoke(apply);
