@@ -38,6 +38,36 @@ public static class FastLoad
             Log.Info($"{mod.Name}: content callback {elapsed.TotalMilliseconds:F0} ms");
     }
 
+    // MetadataLoadContext creates separate Type objects for every mod's dependency
+    // graph. Reuse a completed check only within that graph, never across reloads.
+    private static readonly ConditionalWeakTable<Type, Box> Eligibility = new();
+    private sealed record Box(bool Value);
+    private static readonly Box Allowed = new(true), Excluded = new(false);
+
+    public static bool KnownEligibility(Type type, out bool value)
+    {
+        bool found = Eligibility.TryGetValue(type, out var result);
+        value = found && result.Value;
+        return found;
+    }
+
+    public static bool RememberEligibility(Type type, bool value)
+    {
+        Eligibility.AddOrUpdate(type, value ? Allowed : Excluded);
+        return value;
+    }
+
+    // Ignore types for which TryAutoload would have no work. Keep the original
+    // attribute, side, stable sort and multi-interface dispatch in tML.
+    public static bool HasAutoloader(Type type)
+    {
+        if (type.IsAbstract || type.ContainsGenericParameters) return false;
+        if (typeof(ILoadable).IsAssignableFrom(type)) return true;
+        foreach (var contract in type.GetInterfaces())
+            if (contract.IsGenericType && contract.GetGenericTypeDefinition() == typeof(IAutoload<>)) return true;
+        return false;
+    }
+
     // Keep tML's original sort and constructor logic, but only sort actual configs.
     public static IEnumerable<Type> ConfigTypes(Assembly assembly) =>
         AssemblyManager.GetLoadableTypes(assembly).Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(ModConfig)));
@@ -149,6 +179,15 @@ public static class FastLoad
             // One producer evaluates tML's filters in order. Workers can start on the
             // first window while the producer discovers the rest of the mod.
             foreach (var methods in candidates.Chunk(WindowSize)) {
+                // Prioritize content constructors without stopping workers to scan
+                // ahead or changing the order in which tML filters candidates.
+                int first = 0;
+                for (int i = 0; i < methods.Length; i++) {
+                    if (methods[i] is ConstructorInfo ctor && !ctor.IsStatic && typeof(ILoadable).IsAssignableFrom(ctor.DeclaringType)) {
+                        (methods[i], methods[first]) = (methods[first], methods[i]);
+                        first++;
+                    }
+                }
                 var window = new Window(methods);
                 if (count == 0 && methods.Length == WindowSize) {
                     name = methods[0].Module.Assembly.GetName().Name;
@@ -195,7 +234,12 @@ public static class FastLoad
         var plan = new Plan();
         try {
             token.ThrowIfCancellationRequested();
-            await Parallel.ForEachAsync(plan.Schedule(methods), token, (work, cancel) => {
+            // Leave CPU time for the single registration thread, runtime hooks and asset uploads.
+            var options = new ParallelOptions {
+                CancellationToken = token,
+                MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount * 3 / 4)
+            };
+            await Parallel.ForEachAsync(plan.Schedule(methods), options, (work, cancel) => {
                 var (window, index) = work;
                 int end = Math.Min(window.Methods.Length, (index + 1) * BatchSize);
                 long begin = Stopwatch.GetTimestamp();

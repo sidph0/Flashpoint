@@ -12,6 +12,8 @@ using Terraria.ModLoader;
 using Terraria.ModLoader.Core;
 using Terraria.ModLoader.Config;
 using System.Collections;
+using System.Collections.Concurrent;
+using ReLogic.Content;
 using log4net;
 using log4net.Appender;
 using log4net.Config;
@@ -68,6 +70,10 @@ static class Check
     [ReinitializeDuringResizeArrays]
     sealed class Both : IAutoload<First>, IAutoload<Second> { }
     static readonly List<(Mod, Type, Type)> calls = new();
+    sealed class Content : ModItem { }
+    abstract class AbstractContent : ModItem { }
+    sealed class OpenContent<T> : ModItem { }
+    sealed class Ordinary { }
 
     static void CheckRegistration()
     {
@@ -79,6 +85,13 @@ static class Check
         if (!calls.SequenceEqual(expected.Concat(expected))) throw new Exception("Autoload order or arguments changed");
         var engine = typeof(Mod).Assembly;
         var types = AssemblyManager.GetLoadableTypes(engine);
+        var sample = new[] { typeof(Content), typeof(AbstractContent), typeof(OpenContent<>), typeof(Ordinary), typeof(Both) };
+        if (!sample.Where(FastLoad.HasAutoloader).SequenceEqual(new[] { typeof(Content), typeof(Both) }))
+            throw new Exception("Incorrect autoload candidates");
+        var validate = typeof(AssemblyManager).GetMethod("IsLoadable", BindingFlags.NonPublic | BindingFlags.Static);
+        if (!(bool)validate.Invoke(null, new object[] { null, typeof(Ordinary) }) ||
+            !FastLoad.KnownEligibility(typeof(Ordinary), out bool allowed) || !allowed)
+            throw new Exception("Failed to validate the type and its enclosing type");
         Type[] SortedConfigs(IEnumerable<Type> input) => input.OrderBy(t => t.FullName)
             .Where(t => !t.IsAbstract && t.IsSubclassOf(typeof(ModConfig))).ToArray();
         long start = Stopwatch.GetTimestamp();
@@ -93,6 +106,27 @@ static class Check
             if (!FastLoad.ResizeTypes(typeof(Check).Assembly).SequenceEqual(new[] { typeof(Both) }))
                 throw new Exception($"Resize targets changed on pass {pass}");
         Console.WriteLine($"Config discovery ({types.Length} engine types): sort all {stock:F2} ms, filter first {filtered:F2} ms");
+    }
+
+    static void CheckTransfers()
+    {
+        AssetRepository.SetMainThread();
+        using var assets = new AssetRepository(null);
+        var mod = new TestMod();
+        typeof(Mod).GetProperty("Assets").SetValue(mod, assets);
+        var mods = typeof(ModLoader).GetProperty("Mods");
+        var original = ModLoader.Mods;
+        try {
+            mods.SetValue(null, new Mod[] { mod, new TestMod() });
+            var transfer = typeof(ModContent).GetMethod("DoTransferCompletedAssets", BindingFlags.Static | BindingFlags.NonPublic)
+                .CreateDelegate<Func<bool>>();
+            var queue = (ConcurrentQueue<Action>)typeof(AssetRepository)
+                .GetField("_assetTransferQueue", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(assets);
+            int completed = 0;
+            queue.Enqueue(() => completed++);
+            if (!transfer() || completed != 1 || transfer()) throw new Exception("Asset upload progress not reported correctly");
+        }
+        finally { mods.SetValue(null, original); }
     }
 
     static async Task CheckPlans(MemoryAppender log)
@@ -119,6 +153,15 @@ static class Check
         File.WriteAllBytes(file, new byte[] { 1 });
         await Exercise(candidates, "0/3 windows reused");
         await Exercise(candidates, "3/3 windows reused");
+        var ctor = typeof(Content).GetConstructor(Type.EmptyTypes);
+        int constructors = 0, other = 0;
+        var mixed = Enumerable.Repeat<MethodBase>(ctor, 1)
+            .Concat(Enumerable.Repeat<MethodBase>(candidates[0], 257)).Append(ctor);
+        await run(mixed, m => {
+            if (m == ctor) Interlocked.Increment(ref constructors);
+            else if (m == candidates[0]) Interlocked.Increment(ref other);
+        }, CancellationToken.None);
+        if (constructors != 2 || other != 257) throw new Exception("Content priority lost or repeated approved work");
         Console.WriteLine("Verified exactly-once batches, selection invalidation and truncated plan recovery");
     }
 
@@ -268,6 +311,7 @@ static class Check
         if (flashpoint && args[1] == "cached") {
             CheckEnginePreload();
             CheckRegistration();
+            CheckTransfers();
             await CheckPlans(log);
         }
     }

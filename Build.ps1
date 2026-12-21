@@ -29,6 +29,7 @@ function Compile($name, $target, $out, $refs, $extra = @()) {
 
 $refs = foreach ($lib in 'System.Private.CoreLib','System.Runtime','System.Threading.Tasks.Parallel','System.Threading','System.Console','System.Linq','System.Collections','System.Runtime.Loader','mscorlib','netstandard') { "$runtime\$lib.dll" }
 $refs += $original, $log, "$runtime\System.Security.Cryptography.dll", "$runtime\System.Text.Json.dll", "$steam\Libraries\FNA\1.0.0\FNA.dll", "$steam\Libraries\ReLogic\1.0.0\ReLogic.dll"
+$refs += "$runtime\System.Collections.Concurrent.dll"
 if ($client -eq $steam -or ((Test-Path $client -PathType Container) -and (Get-Item $client).LinkType)) {
     throw 'Client must be a separate local folder, not the Steam installation or a link.'
 }
@@ -59,6 +60,26 @@ function Mark($method, $before, $label) {
 }
 try {
     $manager = $engine.GetType('Terraria.ModLoader.Core.AssemblyManager')
+    # Shared base classes and interfaces occur thousands of times in large mods.
+    # Only memoize normal returns; tML still handles all missing references and errors.
+    $validate = One ($manager.Methods | Where-Object Name -eq IsLoadable)
+    $il = $validate.Body.GetILProcessor()
+    $first = $validate.Body.Instructions[0]
+    $ret = One ($validate.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })
+    $result = $ret.Previous.Operand
+    if ($result.VariableType.FullName -ne 'System.Boolean') { throw 'Unexpected eligibility result' }
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_1))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldloca, $result))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook KnownEligibility)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldloc, $result))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
+    # All leave instructions target the original load of the result.
+    $ret.Previous.OpCode = [OpCodes]::Ldarg_1
+    $ret.Previous.Operand = $null
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Ldloc, $result))
+    $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook RememberEligibility)))
+
     $jit = One ($manager.NestedTypes | Where-Object Name -like '<JITAssembliesAsync>*')
     $step = One ($jit.Methods | Where-Object Name -eq MoveNext)
     $schedule = One ($step.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::ForEachAsync<System.Reflection.MethodBase>*' })
@@ -76,6 +97,11 @@ try {
 
     # Use Terraria's quick splash. DrawSplash still waits for assets, music, art and engine JIT.
     $main = $engine.GetType('Terraria.Main')
+    # Display only: the loader version is part of the multiplayer handshake.
+    $menuVersion = One ($main.Methods | Where-Object Name -eq DrawVersionNumber)
+    $label = One ($menuVersion.Body.Instructions | Where-Object { $_.Operand -like '*ModLoader::get_versionedName()' })
+    $label.OpCode = [OpCodes]::Ldstr
+    $label.Operand = 'Flashpoint v1.0'
     $splash = One ($main.Methods | Where-Object Name -eq DrawSplash)
     $quick = One ($main.Fields | Where-Object Name -eq quickSplash)
     $il = $splash.Body.GetILProcessor()
@@ -85,6 +111,11 @@ try {
     $il.InsertBefore($first, $il.Create([OpCodes]::Stfld, $quick))
 
     $mod = $engine.GetType('Terraria.ModLoader.Mod')
+    $autoload = One ($mod.Methods | Where-Object Name -eq Autoload)
+    $candidate = One ($autoload.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ldftn' -and $_.Operand.Name -eq '<Autoload>b__140_0' })
+    $candidate.Previous.OpCode = [OpCodes]::Ldnull
+    $candidate.Previous.Operand = $null
+    $candidate.Operand = Hook HasAutoloader
     $configTypes = One ($mod.Methods | Where-Object Name -eq AutoloadConfig)
     $discover = One ($configTypes.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
     $discover.Operand = Hook ConfigTypes
@@ -113,6 +144,15 @@ try {
     }
 
     $content = $engine.GetType('Terraria.ModLoader.ModContent')
+    # Stock accumulates transfer progress but returns false. Return the aggregate
+    # so dependent uploads can run within the existing 15 ms loading budget.
+    $transfer = One ($content.Methods | Where-Object Name -eq DoTransferCompletedAssets)
+    $progress = One ($transfer.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Or' })
+    $finishTransfer = $transfer.Body.Instructions[-2]
+    if ($progress.Next.OpCode.Code -ne 'Stloc_0' -or $finishTransfer.OpCode.Code -ne 'Ldc_I4_0') {
+        throw 'Unexpected asset transfer layout'
+    }
+    $finishTransfer.OpCode = [OpCodes]::Ldloc_0
     $callback = One ($content.Methods | Where-Object Name -eq LoadModContent)
     $invoke = One ($callback.Body.Instructions | Where-Object { $_.Operand -like '*System.Action*<Terraria.ModLoader.Mod>::Invoke*' })
     $invoke.OpCode = [OpCodes]::Call
