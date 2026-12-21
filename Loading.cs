@@ -23,14 +23,17 @@ public static class Loading
     private static readonly FieldInfo MainAssembly = Context.GetField("assembly");
     private static readonly FieldInfo Archive = Context.GetField("modFile");
     private static readonly MethodInfo Load = Context.GetMethod("LoadAssemblies");
+    internal static TmodFile FileOf(AssemblyLoadContext context) => (TmodFile)Archive.GetValue(context);
+    internal static Assembly CodeOf(AssemblyLoadContext context) => (Assembly)MainAssembly.GetValue(context);
+    internal static IEnumerable<AssemblyLoadContext> Parents(AssemblyLoadContext context) => (IEnumerable<AssemblyLoadContext>)Dependencies.GetValue(context);
 
     public static void PrepareGroup(IReadOnlyList<AssemblyLoadContext> contexts, int next, CancellationToken token)
     {
         int start = next - 1; // SetCurrentMod already advanced the progress counter.
-        if (MainAssembly.GetValue(contexts[start]) != null) return;
+        if (CodeOf(contexts[start]) != null) return;
         if (start == 0) {
             var files = new TmodFile[contexts.Count];
-            for (int i = 0; i < files.Length; i++) files[i] = (TmodFile)Archive.GetValue(contexts[i]);
+            for (int i = 0; i < files.Length; i++) files[i] = FileOf(contexts[i]);
             StartupCache.Start(files);
         }
 
@@ -45,8 +48,8 @@ public static class Loading
         {
             var context = contexts[index];
             Load.CreateDelegate<Action>(context)();
-            var assembly = (Assembly)MainAssembly.GetValue(context);
-            Metadata.Add(assembly, new Candidates(assembly, (TmodFile)Archive.GetValue(context)));
+            var assembly = CodeOf(context);
+            Metadata.Add(assembly, new Candidates(assembly, context));
         }
         if (end == next) Prepare(start);
         else Parallel.For(start, end, new ParallelOptions { CancellationToken = token }, Prepare);
@@ -54,8 +57,8 @@ public static class Loading
 
     private static bool Ready(AssemblyLoadContext context)
     {
-        foreach (var dep in (IEnumerable<AssemblyLoadContext>)Dependencies.GetValue(context))
-            if (MainAssembly.GetValue(dep) == null) return false;
+        foreach (var dep in Parents(context))
+            if (CodeOf(dep) == null) return false;
         return true;
     }
 
@@ -65,10 +68,10 @@ public static class Loading
     {
         public readonly List<Type> Content = new();
         public readonly List<Type> Config = new();
-        public Candidates(Assembly assembly, TmodFile file = null)
+        public Candidates(Assembly assembly, AssemblyLoadContext context = null)
         {
             var types = AssemblyManager.GetLoadableTypes(assembly);
-            var flags = file == null ? null : StartupCache.Current.Classify(file, types);
+            var flags = context == null ? null : Forge.Index(context, assembly, types, offline: false);
             for (int i = 0; i < types.Length; i++) {
                 int kind = flags == null ? Classification(types[i]) : flags[i * 5 + 4];
                 if ((kind & 1) != 0) Config.Add(types[i]);
@@ -92,8 +95,9 @@ public static class Loading
 
     public static Translations Translate(TmodFile file, GameCulture culture, HashSet<(string Mod, string Path)> changes)
     {
-        if (file == null || culture != GameCulture.DefaultCulture || changes.Count != 0) return Parse(file, culture);
-        return English.GetValue(file, static f => Parse(f, GameCulture.DefaultCulture));
+        if (file == null || changes.Count != 0) return Parse(file, culture);
+        if (culture != GameCulture.DefaultCulture) return Forge.Translate(file, culture, Parse);
+        return English.GetValue(file, static f => Forge.Translate(f, GameCulture.DefaultCulture, Parse));
     }
 
     public static void Clear()

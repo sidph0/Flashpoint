@@ -10,9 +10,21 @@ Flashpoint saves **compilation plans, not native code**, under `Client/JitPlans`
 
 ## Faster repeat launches
 
-Flashpoint overlaps local archive indexing with graphics startup. It saves registration metadata and up to 128 MiB of decompressed startup textures in `Client/StartupCache`. Changes to the ordered mod set, its archive hashes or the loader invalidate this data. Close Flashpoint and delete `Client/StartupCache` to rebuild it. The cache stays local and does not replace server checks.
+Flashpoint overlaps local archive indexing with graphics startup. It saves per-mod metadata and up to 128 MiB of decompressed startup textures in `Client/StartupCache`. Texture data follows the ordered pack. Metadata follows each mod and its dependencies. Close Flashpoint and delete `Client/StartupCache` to rebuild it. The cache stays local and does not replace server checks.
 
 For **warm standby**, run `Flashpoint.bat -profile MyServer -standby`. Save and exit the world normally, then minimize the game at the main menu. Restore it from the Windows taskbar to resume. This keeps the loaded client in memory. It does not keep a multiplayer connection open or accelerate the first launch. Quit the game before running a pack updater or switching profiles.
+
+## Offline pack preparation
+
+After saving a server profile, close the game and run `pwsh -NoProfile -File .\Forge.ps1 -Profile MyServer`. Forge reads the enabled list and requires trusted local `.tmod` files named after the mods. Use `-Mods 'D:\MyMods'` for an alternate folder. This tool loads assemblies from the pack. Use it only with mods you trust. It does not download updates or change the original archives.
+
+Forge prepares type and constructor eligibility, Daybreak hook metadata and binary language tables. Run it again after updating the pack. Changes invalidate the affected mod and its dependency consumers. Normal launches also regenerate missing data as needed. Reloads still execute the mods' code and check the server's requirements.
+
+## Optional engine precompilation
+
+Use `pwsh -NoProfile -File .\Build.ps1 -Crossgen2 'D:\Tools\crossgen2.exe'` with the Windows x64 Microsoft.NETCore.App.Crossgen2.win-x64 8.0.0 tool. This experimental build precompiles the patched engine, Flashpoint helper, FNA, ReLogic and MonoMod.Utils, not reloadable mod assemblies. Run the normal build again to return to managed images. Run Forge after rebuilding the client.
+
+`-generatedregistration` enables experimental direct managed constructor dispatch for eligible public types. Without this flag the game uses its usual constructors. `-auditload` writes content types, IDs where exposed and callback stages to `Client/registration.local.log`. Keep this file private. The `Flashpoint` log timings are inclusive: do not sum nested callback times or add concurrent JIT time to registration.
 
 ## Multiplayer profiles
 

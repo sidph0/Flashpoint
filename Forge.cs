@@ -1,0 +1,184 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using Terraria.Localization;
+using Terraria.ModLoader;
+using Terraria.ModLoader.Core;
+using Pairs = System.Collections.Generic.List<(string Key, string Value)>;
+
+public static class Forge
+{
+    private const BindingFlags Instance = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
+    private static readonly ConditionalWeakTable<Assembly, Dictionary<Type, byte>> Hooks = new();
+    private static readonly ConditionalWeakTable<TmodFile, byte[]> Keys = new();
+    private static readonly bool Generate = Array.IndexOf(Environment.GetCommandLineArgs(), "-generatedregistration") >= 0;
+    private static int built, reused, tables;
+
+    // Key by the actual loaded dependency closure (including present weak references),
+    // not by pack order. The engine still decides which types are loadable.
+    internal static byte[] Bind(AssemblyLoadContext root)
+    {
+        var seen = new HashSet<AssemblyLoadContext>();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        hash.AppendData(typeof(Forge).Module.ModuleVersionId.ToByteArray());
+        hash.AppendData(typeof(Mod).Module.ModuleVersionId.ToByteArray());
+        void Visit(AssemblyLoadContext context) {
+            if (!seen.Add(context)) return;
+            hash.AppendData(Loading.FileOf(context).Hash);
+            foreach (var dep in Loading.Parents(context)) Visit(dep);
+        }
+        Visit(root);
+        byte[] key = hash.GetHashAndReset();
+        Keys.AddOrUpdate(Loading.FileOf(root), key);
+        return key;
+    }
+
+    public static string Slot(TmodFile file) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(file.Name)));
+
+    internal static byte Describe(Type type, Type hook)
+    {
+        byte flags = Loading.Classification(type);
+        if ((flags & 2) != 0 && type.IsVisible && !type.IsValueType && typeof(ILoadable).IsAssignableFrom(type) &&
+            type.GetConstructor(Type.EmptyTypes) != null) flags |= 4;
+        if (hook != null) {
+            flags |= 8;
+            foreach (var method in type.GetMethods(Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+                if (method.IsDefined(hook, false)) flags |= (byte)(method.IsStatic ? 16 : 32);
+        }
+        return flags;
+    }
+
+    internal static bool NoDeclaredHooks(Type type, bool instance) =>
+        Hooks.TryGetValue(type.Assembly, out var map) && map.TryGetValue(type, out byte flags) &&
+        (flags & 8) != 0 && (flags & (instance ? 32 : 16)) == 0;
+
+    internal static byte[] Index(AssemblyLoadContext context, Assembly assembly, Type[] types, bool offline)
+    {
+        var file = Loading.FileOf(context);
+        var key = Bind(context);
+        var cache = StartupCache.Current;
+        var data = cache.Classify(file, types, key, () => {
+            foreach (var dep in Loading.Parents(context).Prepend(context)) {
+                if (dep.Name != "Daybreak") continue;
+                var daybreak = Loading.CodeOf(dep);
+                if (daybreak?.ManifestModule.ModuleVersionId == HookLoading.DaybreakBuild)
+                    return daybreak.GetType("Daybreak.Common.Features.Hooks.BaseHookAttribute", true);
+            }
+            return null;
+        });
+        if (!offline) {
+            var map = new Dictionary<Type, byte>();
+            var direct = Generate ? new List<Type>() : null;
+            for (int i = 0; i < types.Length; i++) {
+                byte flags = data[i * 5 + 4];
+                if ((flags & 8) != 0) map.Add(types[i], flags);
+                if ((flags & 4) != 0) direct?.Add(types[i]);
+            }
+            if (map.Count != 0) Hooks.Add(assembly, map);
+            if (direct != null) Registrar.Prepare(assembly, direct);
+        }
+        return data;
+    }
+
+    internal static Pairs Translate(TmodFile file, GameCulture culture, Func<TmodFile, GameCulture, Pairs> parse)
+    {
+        if (!Keys.TryGetValue(file, out var key)) return parse(file, culture);
+        string slot = Slot(file) + "." + culture.Name + ".lang";
+        byte[] data = StartupCache.Current?.Read(slot, 64 * 1024 * 1024, key);
+        if (data != null) {
+            using var input = new BinaryReader(new MemoryStream(data, writable: false));
+            var result = new Pairs();
+            while (input.BaseStream.Position < data.Length) result.Add((input.ReadString(), input.ReadString()));
+            return result;
+        }
+        var entries = parse(file, culture);
+        if (StartupCache.Current != null) {
+            using var stream = new MemoryStream();
+            using var output = new BinaryWriter(stream);
+            foreach (var pair in entries) { output.Write(pair.Key); output.Write(pair.Value); }
+            StartupCache.Current.Save(slot, stream.GetBuffer().AsSpan(0, (int)stream.Length), key);
+            Interlocked.Increment(ref tables);
+        }
+        return entries;
+    }
+
+    // Offline builds are explicit: only local archives with the requested names,
+    // normal origin and integrity checks, and no developer hot-reload overrides.
+    public static void Build(string folder, string enabled)
+    {
+        var names = System.Text.Json.JsonSerializer.Deserialize<string[]>(File.ReadAllText(enabled));
+        var files = new Dictionary<string, TmodFile>(StringComparer.OrdinalIgnoreCase);
+        var contexts = new Dictionary<string, AssemblyLoadContext>(StringComparer.OrdinalIgnoreCase);
+        var local = typeof(Mod).Assembly.GetType("Terraria.ModLoader.Core.LocalMod", true);
+        var trusted = typeof(Mod).Assembly.GetType("Terraria.ModLoader.Core.ModOrganizer", true)
+            .GetMethod("EnsureFileIsTrusted", BindingFlags.Static | BindingFlags.NonPublic);
+        var verify = typeof(TmodFile).GetMethod("VerifyHash", BindingFlags.NonPublic | BindingFlags.Instance);
+        var contextType = typeof(AssemblyManager).GetNestedType("ModLoadContext", BindingFlags.NonPublic);
+        var references = new Dictionary<string, object>();
+        foreach (string name in names) {
+            if (string.IsNullOrEmpty(name) || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) throw new InvalidDataException("Invalid mod name");
+            var path = Path.Combine(folder, name + ".tmod");
+            using var pin = File.OpenRead(path);
+            using var header = new BinaryReader(pin);
+            if (header.ReadUInt32() != 0x444F4D54 || new Version(header.ReadString()) < new Version(0, 11))
+                throw new InvalidDataException("Update legacy mods through tModLoader before preparing the pack");
+            var file = Startup.Archive(path);
+            using var opened = file.Open();
+            if (file.Name != name || !(bool)verify.Invoke(file, null)) throw new InvalidDataException($"Archive mismatch: {name}");
+            var mod = Activator.CreateInstance(local, Enum.ToObject(local.GetField("location").FieldType, 0), file);
+            var list = Array.CreateInstance(local, 1);
+            list.SetValue(mod, 0);
+            trusted.Invoke(null, new object[] { list });
+            files.Add(name, file);
+            references[name] = local.GetField("properties").GetValue(mod);
+            contexts.Add(name, (AssemblyLoadContext)Activator.CreateInstance(contextType, mod));
+        }
+        foreach (var (name, properties) in references) {
+            IEnumerable<string> Refs(bool weak) => (IEnumerable<string>)properties.GetType().GetMethod("RefNames").Invoke(properties, new object[] { weak });
+            foreach (var dep in Refs(false))
+                if (!contexts.ContainsKey(dep)) throw new InvalidDataException($"Missing dependency: {name} needs {dep}");
+            foreach (var dep in Refs(true))
+                if (contexts.TryGetValue(dep, out var parent)) contextType.GetMethod("AddDependency").Invoke(contexts[name], new object[] { parent });
+        }
+        StartupCache.Start(files.Values.ToArray(), offline: true);
+        var done = new HashSet<AssemblyLoadContext>();
+        var visiting = new HashSet<AssemblyLoadContext>();
+        void Prepare(AssemblyLoadContext context) {
+            if (done.Contains(context)) return;
+            if (!visiting.Add(context)) throw new InvalidDataException("Dependency cycle in requested pack");
+            foreach (var dep in Loading.Parents(context)) Prepare(dep);
+            var file = files[context.Name];
+            byte[] key = Bind(context);
+            var slot = Slot(file) + ".types";
+            if (StartupCache.Current.Read(slot, 16 * 1024 * 1024, key) == null) {
+                EnsureCode(context);
+                var asm = Loading.CodeOf(context);
+                Index(context, asm, AssemblyManager.GetLoadableTypes(asm), true);
+                built++;
+            } else reused++;
+            using (file.Open()) {
+                var cultures = new HashSet<GameCulture> { GameCulture.DefaultCulture };
+                foreach (var entry in file)
+                    if (entry.Name.EndsWith(".hjson", StringComparison.Ordinal) && LocalizationLoader.TryGetCultureAndPrefixFromPath(entry.Name, out var language, out _))
+                        cultures.Add(language);
+                foreach (var culture in cultures) Loading.Translate(file, culture, new());
+            }
+            visiting.Remove(context);
+            done.Add(context);
+        }
+        void EnsureCode(AssemblyLoadContext context) {
+            if (Loading.CodeOf(context) != null) return;
+            foreach (var dep in Loading.Parents(context)) EnsureCode(dep);
+            contextType.GetMethod("LoadAssemblies").CreateDelegate<Action>(context)();
+        }
+        foreach (var ctx in contexts.Values) Prepare(ctx);
+        Console.WriteLine($"Forge: {built} rebuilt, {reused} unchanged, {tables} language tables compiled");
+    }
+}

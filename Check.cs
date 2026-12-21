@@ -20,6 +20,16 @@ using log4net;
 using log4net.Appender;
 using log4net.Config;
 
+public sealed class GeneratedContent : ILoadable
+{
+    public static int Created, Loaded;
+    public static bool Enabled;
+    public GeneratedContent() => Created++;
+    public bool IsLoadingEnabled(Mod mod) => Enabled;
+    public void Load(Mod mod) => Loaded++;
+    public void Unload() => Loaded--;
+}
+
 static class Check
 {
     sealed class Selection : PreJITFilter
@@ -108,6 +118,15 @@ static class Check
             if (!FastLoad.ResizeTypes(typeof(Check).Assembly).SequenceEqual(new[] { typeof(Both) }))
                 throw new Exception($"Resize targets changed on pass {pass}");
         Console.WriteLine($"Config discovery ({types.Length} engine types): sort all {stock:F2} ms, filter first {filtered:F2} ms");
+        typeof(Mod).GetField("loading", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(mod, true);
+        Registrar.Prepare(typeof(Check).Assembly, new() { typeof(GeneratedContent) });
+        int before = Registrar.Count;
+        mod.TryAutoload(typeof(GeneratedContent));
+        if (GeneratedContent.Created != 1 || GeneratedContent.Loaded != 0) throw new Exception("Disabled content loaded");
+        GeneratedContent.Enabled = true;
+        mod.TryAutoload(typeof(GeneratedContent));
+        if (Registrar.Count - before != 2 || GeneratedContent.Created != 2 || GeneratedContent.Loaded != 1 ||
+            mod.GetContent().OfType<GeneratedContent>().Count() != 1) throw new Exception("Incorrect generated registration");
     }
 
     [AttributeUsage(AttributeTargets.Method, Inherited = false)]
@@ -233,9 +252,10 @@ static class Check
 
         var types = new[] { typeof(Ordinary), typeof(Both), typeof(TestConfig) };
         var folder = Path.Combine(Path.GetDirectoryName(path), "StartupCache");
+        var key = System.Security.Cryptography.SHA256.HashData(file.Hash);
         void Verify(bool warm) {
             StartupCache.Start(new[] { file });
-            var meta = StartupCache.Current.Classify(file, types);
+            var meta = StartupCache.Current.Classify(file, types, key, () => null);
             if (meta[4] != 0 || meta[9] != 2 || meta[14] != 1) throw new Exception("Wrong registration metadata");
             using var image = file.GetStream("prepared.rawimg", true);
             var data = new byte[bytes.Length];
@@ -247,7 +267,7 @@ static class Check
         }
         Verify(false);
         Verify(true);
-        foreach (string slot in new[] { "textures", "0.types" }) {
+        foreach (string slot in new[] { "textures", Forge.Slot(file) + ".types" }) {
             string saved = Path.Combine(folder, slot);
             var corrupt = File.ReadAllBytes(saved);
             corrupt[^1] ^= 1;
@@ -258,8 +278,11 @@ static class Check
         var dependency = Archive(null);
         using (dependency.Open()) { }
         var other = new StartupCache(folder, new[] { file, dependency });
-        other.Classify(file, types);
-        if (other.IndexHits != 0) throw new Exception("Changed mod set reused old metadata");
+        other.Classify(file, types, key, () => null);
+        if (other.IndexHits != 1) throw new Exception("Unrelated pack change discarded current metadata");
+        key[0] ^= 1;
+        other.Classify(file, types, key, () => null);
+        if (other.IndexHits != 1) throw new Exception("Changed dependency reused old metadata");
         Console.WriteLine("Verified persistent startup data, damage recovery and pack invalidation");
     }
 

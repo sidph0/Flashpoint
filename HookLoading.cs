@@ -49,7 +49,7 @@ public static class HookLoading
 {
     // Only this Daybreak build uses these exact method queries with inherit:false.
     // Other releases continue to use Daybreak's original discovery path.
-    private static readonly Guid DaybreakBuild = new("bb5aaef1-e0dd-4d8e-bd26-7370d1bace50");
+    internal static readonly Guid DaybreakBuild = new("bb5aaef1-e0dd-4d8e-bd26-7370d1bace50");
     private static readonly List<ILHook> Scans = new();
     private static HookIndex index;
 
@@ -105,7 +105,10 @@ public static class HookLoading
             var query = flags;
             if (flags == (Visibility | BindingFlags.Instance) && type.BaseType != null && Get(type.BaseType, flags).Length == 0)
                 query |= BindingFlags.DeclaredOnly;
-            var matches = type.GetMethods(query).Where(m => m.IsDefined(attribute, inherit: false)).ToArray();
+            bool instance = (flags & BindingFlags.Instance) != 0;
+            bool declaredOnly = !instance || type.BaseType == null || (query & BindingFlags.DeclaredOnly) != 0;
+            var matches = declaredOnly && Forge.NoDeclaredHooks(type, instance) ? Array.Empty<MethodInfo>() :
+                type.GetMethods(query).Where(m => m.IsDefined(attribute, inherit: false)).ToArray();
             cache.AddOrUpdate(type, matches);
             return matches;
         }

@@ -22,10 +22,14 @@ public sealed class StartupCache
     public int TextureHits => hits;
     public int IndexHits => indexes;
 
-    public static void Start(TmodFile[] files) => Current = new StartupCache(Root, files);
+    public static void Start(TmodFile[] files, bool offline = false)
+    {
+        Registrar.Reset();
+        Current = new StartupCache(Root, files, offline);
+    }
     public static void Reset() => Current = null;
 
-    public StartupCache(string folder, TmodFile[] files)
+    public StartupCache(string folder, TmodFile[] files, bool offline = false)
     {
         this.folder = folder;
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -36,10 +40,10 @@ public sealed class StartupCache
             hash.AppendData(file.Hash);
         }
         key = hash.GetHashAndReset();
-        ReadImages();
+        if (!offline) ReadImages();
     }
 
-    private byte[] Read(string name, int max)
+    internal byte[] Read(string name, int max, byte[] artifactKey = null)
     {
         string path = Path.Combine(folder, name);
         if (!File.Exists(path)) return null;
@@ -48,7 +52,7 @@ public sealed class StartupCache
             if (file.Length < 64 || file.Length > max + 64L) return null;
             Span<byte> header = stackalloc byte[64];
             file.ReadExactly(header);
-            if (!header[..32].SequenceEqual(key)) return null;
+            if (!header[..32].SequenceEqual(artifactKey ?? key)) return null;
             byte[] data = GC.AllocateUninitializedArray<byte>((int)file.Length - 64);
             file.ReadExactly(data);
             return header[32..].SequenceEqual(SHA256.HashData(data)) ? data : null;
@@ -59,7 +63,7 @@ public sealed class StartupCache
         }
     }
 
-    private void Save(string name, ReadOnlySpan<byte> data)
+    internal void Save(string name, ReadOnlySpan<byte> data, byte[] artifactKey = null)
     {
         var path = Path.Combine(folder, name);
         var temp = path + "." + Guid.NewGuid().ToString("N");
@@ -67,7 +71,7 @@ public sealed class StartupCache
             Directory.CreateDirectory(folder);
             try {
                 using (var output = File.Open(temp, FileMode.CreateNew, FileAccess.Write)) {
-                    output.Write(key);
+                    output.Write(artifactKey ?? key);
                     output.Write(SHA256.HashData(data));
                     output.Write(data);
                 }
@@ -82,13 +86,13 @@ public sealed class StartupCache
 
     // Only classify types admitted by this run's dependency checks. Persist their
     // module-local identities, never objects, constructors or live config values.
-    public byte[] Classify(TmodFile file, Type[] types)
+    public byte[] Classify(TmodFile file, Type[] types, byte[] artifactKey, Func<Type> hookType)
     {
-        var slot = ids[file] + ".types";
-        var data = Read(slot, types.Length * 5);
+        var slot = Forge.Slot(file) + ".types";
+        var data = Read(slot, types.Length * 5, artifactKey);
         if (data?.Length == types.Length * 5) {
             int i = 0;
-            while (i < types.Length && data[i * 5 + 4] <= 3 &&
+            while (i < types.Length && data[i * 5 + 4] <= 63 &&
                 BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(i * 5)) == types[i].MetadataToken) i++;
             if (i == types.Length) {
                 Interlocked.Increment(ref indexes);
@@ -96,11 +100,12 @@ public sealed class StartupCache
             }
         }
         data = new byte[types.Length * 5];
+        var hook = hookType();
         for (int i = 0; i < types.Length; i++) {
             BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(i * 5), types[i].MetadataToken);
-            data[i * 5 + 4] = Loading.Classification(types[i]);
+            data[i * 5 + 4] = Forge.Describe(types[i], hook);
         }
-        Save(slot, data);
+        Save(slot, data, artifactKey);
         return data;
     }
 
@@ -163,5 +168,6 @@ public sealed class StartupCache
             cache.Save("textures", data.GetBuffer().AsSpan(0, (int)data.Length));
         }
         FastLoad.Mark($"Startup reuse: {cache.indexes}/{cache.ids.Count} type indexes, {cache.hits} texture reads, {cache.images.Count} prepared textures");
+        FastLoad.Mark($"Direct registrations: {Registrar.Count}");
     }
 }

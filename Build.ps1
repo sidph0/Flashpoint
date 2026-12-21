@@ -3,7 +3,8 @@ using namespace Mono.Cecil
 using namespace Mono.Cecil.Cil
 param(
     [string]$SteamPath = "${env:ProgramFiles(x86)}\Steam\steamapps\common\tModLoader",
-    [string]$TestMod
+    [string]$TestMod,
+    [string]$Crossgen2
 )
 $ErrorActionPreference = 'Stop'
 $steam = (Resolve-Path -LiteralPath $SteamPath).Path
@@ -30,6 +31,7 @@ function Compile($name, $target, $out, $refs, $extra = @()) {
 $refs = foreach ($lib in 'System.Private.CoreLib','System.Runtime','System.Threading.Tasks.Parallel','System.Threading','System.Console','System.Linq','System.Collections','System.Runtime.Loader','mscorlib','netstandard') { "$runtime\$lib.dll" }
 $refs += $original, $log, "$runtime\System.Security.Cryptography.dll", "$runtime\System.Text.Json.dll", "$steam\Libraries\FNA\1.0.0\FNA.dll", "$steam\Libraries\ReLogic\1.0.0\ReLogic.dll"
 $refs += "$runtime\System.Collections.Concurrent.dll", "$runtime\System.Linq.Expressions.dll", "$runtime\System.Diagnostics.Process.dll", "$runtime\System.ComponentModel.Primitives.dll"
+$refs += "$runtime\System.Reflection.Emit.Lightweight.dll", "$runtime\System.Reflection.Emit.ILGeneration.dll", "$runtime\System.Reflection.Primitives.dll", "$runtime\System.Memory.dll"
 $monoMod = 'Libraries\monomod.utils\25.0.10\lib\net8.0\MonoMod.Utils.dll'
 if ((Get-FileHash "$steam\$monoMod").Hash -ne 'CDD4A988BE5ADF4603099458069158EB7D08C93880FF2E1A471908F73AECC2BC') {
     throw 'Unexpected MonoMod.Utils release.'
@@ -44,7 +46,9 @@ foreach ($dir in 'Libraries','Content','dotnet','LaunchUtils') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
-Compile FastLoad library "$client\FastLoad.dll" $refs @("$PSScriptRoot\ServerProfiles.cs", "$PSScriptRoot\HookLoading.cs", "$PSScriptRoot\Loading.cs", "$PSScriptRoot\Startup.cs", "$PSScriptRoot\StartupCache.cs")
+$sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar') { "$PSScriptRoot\$name.cs" }
+Compile FastLoad library "$client\FastLoad.dll" $refs $sources
+Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
 # Keep tML's assembly identity, mod filters, validation, order and exception handling.
 $resolver = [DefaultAssemblyResolver]::new()
@@ -57,6 +61,29 @@ function Hook($name, $type = 'FastLoad') { $engine.ImportReference((One ($helper
 function One($items) {
     if (@($items).Count -ne 1 -or $null -eq $items) { throw 'Unexpected loader method layout.' }
     $items
+}
+function TimeCalls($method, $names) {
+    $il = $method.Body.GetILProcessor()
+    $start = Hook Begin LoadProfile
+    $stop = Hook End LoadProfile
+    $ticks = [VariableDefinition]::new($start.ReturnType)
+    $method.Body.Variables.Add($ticks)
+    # Keep the original instruction as a branch target when the compiler shares delegates.
+    foreach ($op in @($method.Body.Instructions)) {
+        if ($op.OpCode.OperandType -eq 'ShortInlineBrTarget') {
+            $op.OpCode = [OpCodes].GetField($op.OpCode.Code.ToString().Replace('_S','')).GetValue($null)
+        }
+        if ($op.OpCode.Code -notin 'Call','Callvirt' -or $op.Operand.Name -notin $names) { continue }
+        $actual = $il.Create($op.OpCode, $op.Operand)
+        $op.OpCode = [OpCodes]::Call
+        $op.Operand = $start
+        $next = $op.Next
+        $il.InsertBefore($next, $il.Create([OpCodes]::Stloc, $ticks))
+        $il.InsertBefore($next, $actual)
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldloc, $ticks))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Ldstr, ($actual.Operand.DeclaringType.Name + '.' + $actual.Operand.Name)))
+        $il.InsertBefore($next, $il.Create([OpCodes]::Call, $stop))
+    }
 }
 function Mark($method, $before, $label) {
     $il = $method.Body.GetILProcessor()
@@ -271,7 +298,7 @@ try {
     $callback = One ($content.Methods | Where-Object Name -eq LoadModContent)
     $invoke = One ($callback.Body.Instructions | Where-Object { $_.Operand -like '*System.Action*<Terraria.ModLoader.Mod>::Invoke*' })
     $invoke.OpCode = [OpCodes]::Call
-    $invoke.Operand = Hook LoadContent
+    $invoke.Operand = Hook Callback LoadProfile
     $load = One ($content.Methods | Where-Object Name -eq Load)
     # The final ret is a leave target. Replace it so every successful load seals the cache.
     $ret = One ($load.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Ret' })
@@ -396,6 +423,25 @@ try {
     $il = $enter.Body.GetILProcessor()
     $il.InsertBefore($ret, $il.Create([OpCodes]::Ldarg_0))
     $il.InsertBefore($ret, $il.Create([OpCodes]::Call, (Hook EnterWorld ServerProfiles)))
+    $standard = One ($engine.GetType('Terraria.ModLoader.ILoadable/AutoloadImpl').Methods | Where-Object Name -eq Autoload)
+    $first = $standard.Body.Instructions[0]
+    $il = $standard.Body.GetILProcessor()
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_1))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook TryRegister Registrar)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
+
+    foreach ($phase in ($content.NestedTypes.Methods | Where-Object Name -like '<Load>b__45_*')) {
+        TimeCalls $phase @('AutoloadConfig','PrepareAssets','Autoload','Load','OnModLoad','SetupContent','PostSetupContent','TransferAllAssets')
+    }
+    TimeCalls (One ($mod.Methods | Where-Object { $_.Name -eq 'AddContent' -and $_.Parameters.Count -eq 1 })) @('Load')
+    TimeCalls (One ($engine.GetType('Terraria.ModLoader.ModType').Methods | Where-Object Name -like '*ILoadable.Load')) @('Load','Register')
+    TimeCalls $load @('ResizeArrays','Initialize','ReloadLanguage','SetupRecipes','SetupBestiary','LoadModContent')
+    TimeCalls (One ($main.Methods | Where-Object Name -eq Initialize)) @('Initialize','Initialize_AlmostEverything','ClientInitialize')
+    TimeCalls $graphics @('CreateResourcePackList','LoadEarlyContent','PrepareAssets')
+    Mark $graphics $graphics.Body.Instructions[0] 'Graphics content initialization started'
+    Mark $graphics $graphics.Body.Instructions[-1] 'Graphics content initialization returned'
     $engine.Write("$client\tModLoader.dll", [WriterParameters]@{WriteSymbols=$true})
 } finally {
     $helper.Dispose()
@@ -409,6 +455,30 @@ $target['tModLoader/1.4.4.9'].dependencies['FastLoad'] = '1.0.0'
 $target['FastLoad/1.0.0'] = @{runtime=@{'FastLoad.dll'=@{}}}
 $deps.libraries['FastLoad/1.0.0'] = @{type='project';serviceable=$false;sha512=''}
 $deps | ConvertTo-Json -Depth 30 | Set-Content "$client\tModLoader.deps.json" -Encoding utf8NoBOM
+
+if ($Crossgen2) {
+    # Compile the already patched engine. Never include reloadable mod assemblies.
+    $tool = (Resolve-Path -LiteralPath $Crossgen2).Path
+    $assemblies = @{}
+    foreach ($dir in $runtime, "$client\Libraries", $client) {
+        foreach ($file in (Get-ChildItem $dir -Filter *.dll -File -Recurse:($dir -eq "$client\Libraries"))) {
+            if ($file.FullName -match 'Native|BuildHost|\.resources\.dll$' -or $file.Name -eq 'Forge.dll') { continue }
+            if (!$assemblies.ContainsKey($file.Name)) { $assemblies[$file.Name] = $file.FullName }
+        }
+    }
+    foreach ($name in 'FastLoad.dll','tModLoader.dll','FNA.dll','ReLogic.dll','MonoMod.Utils.dll') {
+        $inputPath = $assemblies[$name]
+        if (!$inputPath.StartsWith("$client\", [StringComparison]::OrdinalIgnoreCase)) { throw 'Native image path is outside the separate client' }
+        $image = "$inputPath.r2r"
+        $references = foreach ($key in $assemblies.Keys) { if ($key -ne $name) { '-r:"' + $assemblies[$key] + '"' } }
+        $response = Join-Path $client 'crossgen.rsp'
+        $references | Set-Content $response -Encoding utf8NoBOM
+        try { & $tool $inputPath "@$response" --targetos windows --targetarch x64 -O -o $image }
+        finally { Remove-Item -LiteralPath $response }
+        if ($LASTEXITCODE) { throw "Crossgen2 failed: $name" }
+        Move-Item $image $inputPath -Force
+    }
+}
 
 $scratch = [IO.Directory]::CreateTempSubdirectory('FastLoad-').FullName
 $check = Join-Path $scratch Check.dll

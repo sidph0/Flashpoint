@@ -27,15 +27,6 @@ public static class FastLoad
         return 0;
     }
 
-    public static void LoadContent(Action<Mod> load, Mod mod)
-    {
-        long start = Stopwatch.GetTimestamp();
-        load(mod);
-        var elapsed = Stopwatch.GetElapsedTime(start);
-        if (elapsed.TotalMilliseconds >= 100)
-            Log.Info($"{mod.Name}: content callback {elapsed.TotalMilliseconds:F0} ms");
-    }
-
     // MetadataLoadContext creates separate Type objects for every mod's dependency
     // graph. Reuse a completed check only within that graph, never across reloads.
     private static readonly ConditionalWeakTable<Type, Box> Eligibility = new();
