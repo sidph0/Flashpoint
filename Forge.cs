@@ -109,6 +109,48 @@ public static class Forge
         return entries;
     }
 
+    // Inspect metadata, never execute a hook offline. Only target real engine
+    // methods referenced by the installed HookGen accessors. Runtime detours
+    // still decide which of these candidates actually run, and in what order.
+    private static void PrepareHooks(IEnumerable<TmodFile> files)
+    {
+        using var hooks = Mono.Cecil.ModuleDefinition.ReadModule(Assembly.Load("TerrariaHooks").Location);
+        var accessors = new Dictionary<string, Mono.Cecil.MethodReference>();
+        foreach (var type in hooks.GetTypes()) {
+            if (!type.Name.StartsWith("IL_", StringComparison.Ordinal) && !type.Name.StartsWith("On_", StringComparison.Ordinal)) continue;
+            foreach (var method in type.Methods) {
+                if (method.Name.StartsWith("add_", StringComparison.Ordinal) && method.HasBody &&
+                    method.Body.Instructions[0].Operand is Mono.Cecil.MethodReference target)
+                    accessors.TryAdd(method.FullName, target);
+            }
+        }
+        using var engine = Mono.Cecil.ModuleDefinition.ReadModule(typeof(Mod).Assembly.Location);
+        var targets = new Dictionary<int, (int Size, bool Edit)>();
+        foreach (var file in files) {
+            using var handle = file.Open();
+            using var bytes = new MemoryStream(file.GetModAssembly(), writable: false);
+            using var mod = Mono.Cecil.ModuleDefinition.ReadModule(bytes);
+            foreach (var member in mod.GetMemberReferences()) {
+                if (member.DeclaringType.Scope?.Name != "TerrariaHooks" || !member.Name.StartsWith("add_", StringComparison.Ordinal) ||
+                    !accessors.TryGetValue(member.FullName, out var target)) continue;
+                var owner = engine.GetType(target.DeclaringType.FullName);
+                var method = owner?.Methods.FirstOrDefault(m => m.Name == target.Name && m.FullName == target.FullName);
+                if (method == null || !method.HasBody || method.HasGenericParameters || owner.HasGenericParameters) continue;
+                int token = method.MetadataToken.ToInt32();
+                targets[token] = (method.Body.CodeSize, targets.GetValueOrDefault(token).Edit || member.DeclaringType.Name.StartsWith("IL_", StringComparison.Ordinal));
+            }
+        }
+        var selected = targets.OrderByDescending(e => e.Value.Size).Take(HookPreparation.Limit).ToArray();
+        using var stream = new MemoryStream();
+        using var output = new BinaryWriter(stream);
+        foreach (var entry in selected) {
+            output.Write(entry.Key);
+            output.Write(entry.Value.Edit);
+        }
+        StartupCache.Current.Save("hook-seed", stream.GetBuffer().AsSpan(0, (int)stream.Length), HookPreparation.SeedKey(files));
+        Console.WriteLine($"Forge: {selected.Length} first-launch engine hook hints");
+    }
+
     // Offline builds are explicit: only local archives with the requested names,
     // normal origin and integrity checks, and no developer hot-reload overrides.
     public static void Build(string folder, string enabled, string profile, string compiler)
@@ -179,6 +221,7 @@ public static class Forge
             contextType.GetMethod("LoadAssemblies").CreateDelegate<Action>(context)();
         }
         foreach (var ctx in contexts.Values) Prepare(ctx);
+        PrepareHooks(files.Values);
         if (compiler != null) FixedPack.Prepare(profile, compiler, files);
         Console.WriteLine($"Forge: {built} rebuilt, {reused} unchanged, {tables} language tables compiled");
     }

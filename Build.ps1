@@ -157,6 +157,28 @@ try {
         $il = $waiting.Body.GetILProcessor()
         $watch = One ($waiting.Body.Instructions | Where-Object { $_.Operand.Name -eq 'StartNew' })
         $il.InsertAfter($watch, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Waiting)))))
+        # Asset.Value can block even if the original request was asynchronous.
+        $complete = One ($waiting.Body.Instructions | Where-Object { $_.Operand.Name -eq 'OnBlockingLoadCompleted' })
+        $result = $complete.Next
+        $il.InsertBefore($result, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($result, $il.Create([OpCodes]::Ldarg_1))
+        $il.InsertBefore($result, $il.Create([OpCodes]::Call, $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq Requested)))))
+        # Don't wait an entire frame to drain a repository that has no assets or actions pending.
+        $repo = $assets.GetType('ReLogic.Content.AssetRepository')
+        $all = One ($repo.Methods | Where-Object Name -eq TransferAllAssets)
+        $il = $all.Body.GetILProcessor()
+        $first = $all.Body.Instructions[0]
+        $queue = One ($repo.Fields | Where-Object Name -eq _assetTransferQueue)
+        $empty = $assets.ImportReference((One ($helper.GetType('AssetPrediction').Methods | Where-Object Name -eq IsIdle)))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Volatile))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldfld, (One ($repo.Fields | Where-Object Name -eq _Remaining))))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Brtrue_S, $first))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldfld, $queue))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Call, $empty))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
         $assets.Write("$client\$relogic")
     } finally { $assets.Dispose() }
 
@@ -207,9 +229,20 @@ try {
         $clone.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Clone)))
         $generate.OpCode = [OpCodes]::Call
         $generate.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Generate)))
+        $update = One ($state.Methods | Where-Object Name -eq UpdateEndOfChain)
+        $copy = One ($update.Body.Instructions | Where-Object { $_.Operand -like '*DynamicMethodDefinition::.ctor(MonoMod.Utils.DynamicMethodDefinition)' })
+        $copy.OpCode = [OpCodes]::Call
+        $copy.Operand = $rt.ImportReference((One ($helper.GetType('HookPreparation').Methods | Where-Object Name -eq Editable)))
         $rt.Write("$client\$detour", [WriterParameters]@{WriteSymbols=$true})
     } finally { $rt.Dispose() }
 
+    # Restore a matching minimized main menu before initializing FNA or Steam.
+    $entry = $engine.EntryPoint
+    $il = $entry.Body.GetILProcessor()
+    $first = $entry.Body.Instructions[0]
+    $il.InsertBefore($first, $il.Create([OpCodes]::Call, (Hook TryResume Standby)))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+    $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
     $manager = $engine.GetType('Terraria.ModLoader.Core.AssemblyManager')
     $context = One ($manager.NestedTypes | Where-Object Name -eq ModLoadContext)
     $ctor = One ($context.Methods | Where-Object Name -eq '.ctor')
@@ -244,6 +277,15 @@ try {
     $read.Operand = Hook PrepareGroup Loading
 
     $archive = $engine.GetType('Terraria.ModLoader.Core.TmodFile')
+    $verify = One ($archive.Methods | Where-Object Name -eq VerifyHash)
+    $check = One ($verify.Body.Instructions | Where-Object { $_.Operand.Name -eq '_VerifyHash' })
+    $check.Operand = Hook CheckArchive Startup
+    # Close unused pins on cancellation and failure as well as successful selection.
+    $il = $run.Body.GetILProcessor()
+    $selected = One ($run.Body.Instructions | Where-Object { $_.Operand.Name -eq 'SelectAndSortMods' })
+    $il.InsertAfter($selected, $il.Create([OpCodes]::Call, (Hook EndChecks Startup)))
+    $failure = One ($run.Body.ExceptionHandlers | Where-Object { $_.CatchType.FullName -eq 'System.Exception' })
+    $il.InsertAfter($failure.HandlerStart, $il.Create([OpCodes]::Call, (Hook EndChecks Startup)))
     $readTable = One ($archive.Methods | Where-Object Name -eq Read)
     $table = One ($readTable.Body.Instructions | Where-Object { $_.OpCode.Code -eq 'Stfld' -and $_.Operand.Name -eq 'fileTable' })
     $il = $readTable.Body.GetILProcessor()
@@ -374,35 +416,47 @@ try {
 
     $mod = $engine.GetType('Terraria.ModLoader.Mod')
     $autoload = One ($mod.Methods | Where-Object Name -eq Autoload)
-    # Move only the optional 80px icon into the first getter call. Use the original
-    # loader's dimensions, error handling and placeholder. Keep bestiary icons eager.
-    $icon = One ($autoload.Body.Instructions | Where-Object { $_.Operand -eq 'icon.png' })
-    $from = $icon.Previous.Previous.Previous.Previous
-    $until = (One ($autoload.Body.Instructions | Where-Object { $_.Operand.Name -eq 'set_ModIcon' })).Next
-    if ($from.OpCode.Code -ne 'Ldarg_0' -or $icon.Previous.OpCode.Code -ne 'Ldloca_S') { throw 'Unexpected icon loader' }
-    $pending = [FieldDefinition]::new('loadMenuIcon', [Mono.Cecil.FieldAttributes]::Private, $engine.TypeSystem.Boolean)
-    $mod.Fields.Add($pending)
-    $getter = One ($mod.Methods | Where-Object Name -eq get_ModIcon)
-    $il = $getter.Body.GetILProcessor()
-    $read = $getter.Body.Instructions[0]
-    $errorText = [VariableDefinition]::new($engine.TypeSystem.String)
-    $getter.Body.Variables.Add($errorText)
-    $il.InsertBefore($read, $il.Create([OpCodes]::Ldarg_0))
-    $il.InsertBefore($read, $il.Create([OpCodes]::Ldfld, $pending))
-    $il.InsertBefore($read, $il.Create([OpCodes]::Brfalse, $read))
-    $il.InsertBefore($read, $il.Create([OpCodes]::Ldarg_0))
-    $il.InsertBefore($read, $il.Create([OpCodes]::Ldc_I4_0))
-    $il.InsertBefore($read, $il.Create([OpCodes]::Stfld, $pending))
-    $icon.Previous.Operand = $errorText
-    $body = $autoload.Body.GetILProcessor()
-    $body.InsertBefore($from, $body.Create([OpCodes]::Ldarg_0))
-    $body.InsertBefore($from, $body.Create([OpCodes]::Ldc_I4_1))
-    $body.InsertBefore($from, $body.Create([OpCodes]::Stfld, $pending))
-    while ($from -ne $until) {
-        $move = $from
-        $from = $move.Next
-        $body.Remove($move)
-        $il.InsertBefore($read, $move)
+    # Move each icon's original read, validation and fallback into its first UI use.
+    foreach ($size in 'ModIcon','SmallModIcon') {
+        $small = $size -eq 'SmallModIcon'
+        $filename = if ($small) { 'icon_small.png' } else { 'icon.png' }
+        $icon = One ($autoload.Body.Instructions | Where-Object { $_.Operand -eq $filename })
+        $from = $icon.Previous.Previous.Previous.Previous
+        $until = (One ($autoload.Body.Instructions | Where-Object { $_.Operand.Name -eq "set_$size" })).Next
+        if ($from.OpCode.Code -ne 'Ldarg_0' -or $icon.Previous.OpCode.Code -ne 'Ldloca_S') { throw 'Unexpected icon loader' }
+        $pending = [FieldDefinition]::new("load$size", [Mono.Cecil.FieldAttributes]::Private, $engine.TypeSystem.Boolean)
+        $mod.Fields.Add($pending)
+        $getter = One ($mod.Methods | Where-Object Name -eq "get_$size")
+        $il = $getter.Body.GetILProcessor()
+        $read = $getter.Body.Instructions[0]
+        $errorText = [VariableDefinition]::new($engine.TypeSystem.String)
+        $getter.Body.Variables.Add($errorText)
+        $il.InsertBefore($read, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($read, $il.Create([OpCodes]::Ldfld, $pending))
+        $il.InsertBefore($read, $il.Create([OpCodes]::Brfalse, $read))
+        $il.InsertBefore($read, $il.Create([OpCodes]::Ldarg_0))
+        $il.InsertBefore($read, $il.Create([OpCodes]::Ldc_I4_0))
+        $il.InsertBefore($read, $il.Create([OpCodes]::Stfld, $pending))
+        $icon.Previous.Operand = $errorText
+        if ($small) {
+            $check = $until.Next.Next
+            $until = $check.Operand
+            $check.Operand = $read
+            $check.Previous.OpCode = [OpCodes]::Ldfld
+            $check.Previous.Operand = $read.Next.Operand
+            $errorLoad = One ($autoload.Body.Instructions | Where-Object { $_.Previous.Operand -eq 'Failed to load icon_small.png. Reason: ' })
+            $errorLoad.OpCode = [OpCodes]::Ldloc_0
+        }
+        $body = $autoload.Body.GetILProcessor()
+        $body.InsertBefore($from, $body.Create([OpCodes]::Ldarg_0))
+        $body.InsertBefore($from, $body.Create([OpCodes]::Ldc_I4_1))
+        $body.InsertBefore($from, $body.Create([OpCodes]::Stfld, $pending))
+        while ($from -ne $until) {
+            $move = $from
+            $from = $move.Next
+            $body.Remove($move)
+            $il.InsertBefore($read, $move)
+        }
     }
     $types = One ($autoload.Body.Instructions | Where-Object { $_.Operand -like '*AssemblyManager::GetLoadableTypes*' })
     $types.Operand = Hook ContentTypes Loading
@@ -438,6 +492,19 @@ try {
         $method = One ($systems.Methods | Where-Object Name -eq $caller)
         $query = One ($method.Body.Instructions | Where-Object { $_.Operand -like '*SystemLoader::TypesWithResizeArraysAttribute*' })
         $query.Operand = Hook ResizeTypes
+    }
+
+    $recipe = $engine.GetType('Terraria.Recipe')
+    $crafted = One ($recipe.Methods | Where-Object Name -eq UpdateWhichItemsAreCrafted)
+    $index = One ($crafted.Body.Instructions | Where-Object { $_.Operand.Name -eq 'CraftingRecipeIndices' })
+    $convert = One ($crafted.Body.Instructions | Where-Object { $_.Operand.Name -eq '<UpdateWhichItemsAreCrafted>b__65_0' })
+    $convert = $convert.Previous.Previous.Previous.Previous.Previous
+    if ($convert.OpCode.Code -ne 'Ldsfld') { throw 'Unexpected recipe index projection' }
+    $convert.OpCode = [OpCodes]::Call
+    $convert.Operand = Hook RecipeIndex Loading
+    for ($op = $convert.Next; $op -ne $index; $op = $op.Next) {
+        $op.OpCode = [OpCodes]::Nop
+        $op.Operand = $null
     }
 
     $content = $engine.GetType('Terraria.ModLoader.ModContent')

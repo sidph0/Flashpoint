@@ -128,6 +128,15 @@ public static class Loading
         FastLoad.Mark($"Queued {queued} Luminance effects before content setup");
     }
 
+    // Keep tML's live eligibility decisions, but avoid creating empty lists
+    // and LINQ iterators for the majority of items with no crafting recipe.
+    public static int[][] RecipeIndex(List<int>[] lists)
+    {
+        var result = new int[lists.Length][];
+        for (int i = 0; i < lists.Length; i++) result[i] = lists[i]?.ToArray() ?? Array.Empty<int>();
+        return result;
+    }
+
     public static void ReserveSamples()
     {
         int items = ItemLoader.ItemCount;

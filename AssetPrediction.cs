@@ -24,6 +24,7 @@ public sealed class AssetPrediction
     // immediately for bursts of synchronous requests, within tML's 15 ms budget.
     private static readonly AutoResetEvent Pending = new(false);
     private static long lastWait;
+    public static bool IsIdle(ConcurrentQueue<Action> queue) => StartupCache.Current != null && queue.IsEmpty;
     public static void Waiting() => Interlocked.Exchange(ref lastWait, Stopwatch.GetTimestamp());
     public static void UploadQueued()
     {

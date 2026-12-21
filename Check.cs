@@ -221,6 +221,15 @@ static class Check
         typeof(TmodFile).GetMethod("Save", hidden).Invoke(source, null);
         Startup.ReadHeader(path);
         var file = Startup.Archive(path);
+        Startup.Precheck(file);
+        if (!Startup.CheckArchive(file)) throw new Exception("Valid archive rejected");
+        var original = File.ReadAllBytes(path);
+        var damaged = original.ToArray();
+        damaged[^1] ^= 1;
+        File.WriteAllBytes(path, damaged);
+        Startup.Precheck(file);
+        if (Startup.CheckArchive(file) || Startup.CheckArchive(file)) throw new Exception("Damaged archive accepted");
+        File.WriteAllBytes(path, original);
         if (file.Name != "Indexed") throw new Exception("Early archive header was not available at discovery");
         using (file.Open()) {
             using var initial = file.GetStream("raw.png", true);
@@ -307,8 +316,18 @@ static class Check
         string[] paths = { "AutoloadedEffects/Shaders/Fog.fxc", "Assets/AutoloadedEffects/Filters/Moon.xnb",
             "Compiler/AutoloadedEffects/Shaders/Fog.fxc", "AutoloadedEffects/Shaders/Fog.fx", "UI/World.xnb" };
         if (!paths.Where(Loading.IsEffect).SequenceEqual(paths.Take(2))) throw new Exception("Incorrect effect requests");
+        string[] args = { "loader", "-profile", "first", "-standby" };
+        string host = Standby.HostKey(args);
+        if (host == null || host == Standby.HostKey(args.Append("-fixed").ToArray()) ||
+            Standby.HostKey(args.Append("-join").ToArray()) != null || Standby.HostKey(args[..3]) != null)
+            throw new Exception("Incorrect standby reuse");
+        args[2] = "other";
+        if (host == Standby.HostKey(args)) throw new Exception("Profiles shared a standby host");
         var mod = new TestMod();
-        if (mod.ModIcon != null) throw new Exception("Unloaded mod requested graphics before autoload");
+        if (mod.ModIcon != null || mod.SmallModIcon != null) throw new Exception("Unloaded mod requested graphics before autoload");
+        var recipes = Loading.RecipeIndex(new List<int>[] { null, new() { 7, 2 }, new(), new() { 19 } });
+        if (recipes[0].Length != 0 || recipes[2].Length != 0 || recipes[3].Single() != 19 || !recipes[1].SequenceEqual(new[] { 7, 2 }))
+            throw new Exception("Crafting recipe order or empty groups changed");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -364,6 +383,7 @@ static class Check
         var save = typeof(StartupCache).GetMethod("Save", BindingFlags.Instance | BindingFlags.NonPublic)
             .CreateDelegate<SaveHint>(cache);
         save("hooks", BitConverter.GetBytes(target.MetadataToken), null);
+        save("il-edits", BitConverter.GetBytes(target.MetadataToken), null);
         StartupCache.Reset();
         StartupCache.Start(empty);
         cache = StartupCache.Current;
@@ -371,6 +391,11 @@ static class Check
         using (var clone = HookPreparation.Clone(target)) {
             var call = HookPreparation.Generate(clone).CreateDelegate<Func<bool, int>>();
             if (cache.Hooks.Used != 1 || call(false) != -1 || call(true) != 1) throw new Exception("Incorrect warmed hook body");
+            using var first = HookPreparation.Editable(clone);
+            first.Definition.Body.Instructions.Clear();
+            using var second = HookPreparation.Editable(clone);
+            if (cache.Hooks.EditHits != 1 || second.Definition.Body.Instructions.Count == 0 || clone.Definition.Body.Instructions.Count == 0)
+                throw new Exception("IL edits leaked between chain rebuilds");
         }
         using (var clone = HookPreparation.Clone(target)) {
             if (cache.Hooks.Used != 1) throw new Exception("Mutable clone was shared between detours");
@@ -401,7 +426,11 @@ static class Check
             var queue = (ConcurrentQueue<Action>)typeof(AssetRepository)
                 .GetField("_assetTransferQueue", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(assets);
             int completed = 0;
+            StartupCache.Start(Array.Empty<TmodFile>());
+            if (!AssetPrediction.IsIdle(queue)) throw new Exception("Idle transfer reported work");
             queue.Enqueue(() => completed++);
+            if (AssetPrediction.IsIdle(queue)) throw new Exception("Queued continuation discarded");
+            StartupCache.Reset();
             if (!transfer() || completed != 1 || transfer()) throw new Exception("Asset upload progress not reported correctly");
         }
         finally { mods.SetValue(null, original); }

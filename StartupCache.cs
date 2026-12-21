@@ -17,6 +17,7 @@ public sealed class StartupCache
     private readonly string folder;
     private readonly byte[] key;
     private readonly Dictionary<TmodFile, int> ids = new();
+    internal IEnumerable<TmodFile> Files => ids.Keys;
     private readonly ConcurrentDictionary<long, ArraySegment<byte>> images = new();
     private int bytes, hits, indexes, dirty;
     internal readonly AssetPrediction Prediction;

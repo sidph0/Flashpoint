@@ -12,7 +12,7 @@ Flashpoint saves **compilation plans, not native code**, under `Client/JitPlans`
 
 Flashpoint overlaps local archive indexing with graphics startup. It saves per-mod metadata and up to 128 MiB of decompressed startup textures in `Client/StartupCache`. Texture data follows the ordered pack. Metadata follows each mod and its dependencies. Close Flashpoint and delete `Client/StartupCache` to rebuild it. The cache stays local and does not replace server checks.
 
-For **warm standby**, run `Flashpoint.bat -profile MyServer -standby`. Save and exit the world normally, then minimize the game at the main menu. Restore it from the Windows taskbar to resume. This keeps the loaded client in memory. It does not keep a multiplayer connection open or accelerate the first launch. Quit the game before running a pack updater or switching profiles.
+For **warm standby**, run `Flashpoint.bat -profile MyServer -standby`. Save and exit the world normally, then minimize the game at the main menu. Repeat the same command or restore the window from the taskbar to resume. The launcher only reuses a minimized menu with the same profile, mode and startup arguments. A direct join is never redirected. Standby retains the client in memory; it does not keep a connection open or accelerate the first launch. Quit the game before updating the pack or switching profiles.
 
 ## Offline pack preparation
 

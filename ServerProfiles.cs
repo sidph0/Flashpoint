@@ -56,6 +56,9 @@ public static class ServerProfiles
         return state;
     }
 
+    internal static bool RequiredAtStartup(TmodFile file) => active != null &&
+        active.Mods.TryGetValue(file.Name, out var pin) && pin.Matches(file);
+
     public static string EnabledPath(string original)
     {
         if (Folder == null) return original;
