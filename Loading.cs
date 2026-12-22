@@ -38,6 +38,7 @@ public static class Loading
             var files = new TmodFile[contexts.Count];
             for (int i = 0; i < files.Length; i++) files[i] = FileOf(contexts[i]);
             FixedPack.Begin(files);
+            Standby.Capture(files);
             StartupCache.Start(files);
         }
 
@@ -118,7 +119,8 @@ public static class Loading
     {
         if (file == null || changes.Count != 0) return Parse(file, culture);
         if (culture != GameCulture.DefaultCulture) return Forge.Translate(file, culture, Parse);
-        return English.GetValue(file, static f => Forge.Translate(f, GameCulture.DefaultCulture, Parse));
+        return English.GetValue(file, static f => StartupCache.Current?.Registration?.TakeText(f, GameCulture.DefaultCulture)
+            ?? Forge.Translate(f, GameCulture.DefaultCulture, Parse));
     }
 
     // This Luminance release requests these compiled effects synchronously in
@@ -130,19 +132,23 @@ public static class Loading
         (path.Contains("AutoloadedEffects/Shaders/") || path.Contains("AutoloadedEffects/Filters/")) &&
         !path.Contains("Compiler/");
 
-    public static void QueueEffects()
+    public static void QueueEffects(bool early)
     {
+        var prediction = StartupCache.Current?.Prediction;
+        if (early && (!FixedPack.Active() || prediction == null)) return;
         if (Terraria.Main.dedServ || !ModLoader.TryGetMod("Luminance", out var luminance) ||
             luminance.Code.ManifestModule.ModuleVersionId != LuminanceBuild) return;
         int queued = 0;
         foreach (var mod in ModLoader.Mods) {
             if (AssemblyLoadContext.GetLoadContext(mod.Code) is not { } context || !Context.IsInstanceOfType(context)) continue;
             foreach (var entry in AssetIndex.For(FileOf(context)).Effects) {
-                mod.Assets.Request<Effect>(entry.Name[..^4], AssetRequestMode.AsyncLoad);
+                string path = prediction == null ? entry.Name[..^4] : prediction.EffectPath(mod, entry, early);
+                if (path == null) continue;
+                mod.Assets.Request<Effect>(path, AssetRequestMode.AsyncLoad);
                 queued++;
             }
         }
-        FastLoad.Mark($"Queued {queued} Luminance effects before content setup");
+        if (queued > 0) FastLoad.Mark($"Queued {queued} Luminance effects before {(early ? "array resize" : "content setup")}");
     }
 
     // Keep tML's live eligibility decisions, but avoid creating empty lists

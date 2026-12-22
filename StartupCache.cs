@@ -33,7 +33,7 @@ public sealed class StartupCache
         var status = new MemoryStatus { Size = 64 };
         if (OperatingSystem.IsWindows() && GlobalMemoryStatusEx(ref status)) available = Math.Min(available, status.AvailablePhysical);
         else if (info.MemoryLoadBytes > 0) available = Math.Min(available, info.HighMemoryLoadThresholdBytes - info.MemoryLoadBytes);
-        // Allow room for decoded assets, the retained image cache and its write buffer.
+        // Allow room for decoded assets alongside the retained image cache.
         return (int)Math.Clamp(available / 32, 0, 256 << 20);
     }
 
@@ -49,12 +49,27 @@ public sealed class StartupCache
         if (!FixedPack.Collectible()) PrepareImages();
     }
 
-    // The texture file is not part of warm.bin. Validate its payload while the
-    // graphics thread starts, but never bind it before the ordered key is known.
+    private static Task imageWrite;
+    private static readonly CancellationTokenSource exiting = new();
+
+    static StartupCache()
+    {
+        AppDomain.CurrentDomain.ProcessExit += (_, _) => {
+            exiting.Cancel();
+            Volatile.Read(ref imageWrite)?.GetAwaiter().GetResult();
+        };
+    }
+
+    // A second load must not consume the previous generation or race its rename.
+    // On the first load there is no writer, and no wait at the menu barrier.
+    private static void JoinImages() => Interlocked.Exchange(ref imageWrite, null)?.GetAwaiter().GetResult();
+
+    // Validate during graphics startup but bind only after checking the pack key.
     private static Task<(byte[] Key, byte[] Data)> pendingImages;
     private static void PrepareImages()
     {
         pendingImages ??= Task.Run(() => {
+            JoinImages();
             var path = Path.Combine(Root, "textures");
             if (!File.Exists(path)) return default;
             try {
@@ -75,6 +90,7 @@ public sealed class StartupCache
     private readonly ConcurrentDictionary<long, ArraySegment<byte>> images = new();
     private int bytes, hits, indexes, dirty;
     internal readonly AssetPrediction Prediction;
+    internal CriticalPath.Registration Registration;
     public HookPreparation Hooks { get; private set; }
     public static void Predict(Terraria.ModLoader.Mod mod)
     {
@@ -82,11 +98,13 @@ public sealed class StartupCache
         if (cache?.Prediction == null || Terraria.Main.dedServ) return;
         if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(mod.Code) is not { } context || context == System.Runtime.Loader.AssemblyLoadContext.Default) return;
         var file = Loading.FileOf(context);
+        int index = cache.ids[file];
+        cache.Registration?.Visit(index);
         AssetIndex.Bind(mod.RootContentSource, file);
         Presentation.Prepare(mod);
         AudioReplay.Bind(mod, file, cache);
         ResourcePlan.Bind(mod, file, cache);
-        cache.Prediction.Prepare(mod, file, cache.ids[file]);
+        cache.Prediction.Prepare(mod, file, index);
     }
     public int TextureHits => hits;
     public int IndexHits => indexes;
@@ -98,11 +116,17 @@ public sealed class StartupCache
         PackIndex.Restored = PackIndex.Indexed = 0;
         Current = new StartupCache(Root, files, offline);
         if (!offline && LoadProfile.Audit) LoadProfile.Start();
-        if (!offline) Current.Hooks = new HookPreparation(Current);
-        if (!offline) WorldEntry.Prepare(Current, Current.key);
+        if (!offline) {
+            if (FixedPack.Active() && files.Length > 1 && Environment.ProcessorCount >= 4)
+                Current.Registration = new CriticalPath.Registration(Current, files.Length);
+            Current.Hooks = new HookPreparation(Current);
+            WorldEntry.Prepare(Current, Current.key);
+            Current.Prediction.Start(Current);
+        }
     }
     public static void Reset()
     {
+        WorldEntry.ResetGraphics();
         var cache = Current;
         if (LoadProfile.Audit) LoadProfile.Finish(save: false);
         Stop(cache);
@@ -111,10 +135,14 @@ public sealed class StartupCache
 
     private static void Stop(StartupCache cache)
     {
+        TempestPlan.Stop();
         Current = null;
         FastLoad.ResetProgress();
         ArrayPreparation.Reset();
         AudioReplay.Finish();
+        FargoRegistration.Clear();
+        MusicBooks.Finish();
+        cache?.Registration?.Stop();
         cache?.Prediction?.Stop();
         cache?.Hooks?.Dispose();
     }
@@ -235,7 +263,10 @@ public sealed class StartupCache
     {
         var early = folder == Root ? Interlocked.Exchange(ref pendingImages, null) : null;
         byte[] data;
-        if (early == null) data = Read("textures", AssetBudget);
+        if (early == null) {
+            if (folder == Root) JoinImages();
+            data = Read("textures", AssetBudget);
+        }
         else {
             var prepared = early.GetAwaiter().GetResult();
             if (prepared.Data == null || prepared.Data.Length > AssetBudget || !key.AsSpan().SequenceEqual(prepared.Key)) return;
@@ -321,6 +352,49 @@ public sealed class StartupCache
         finally { if (cost != 0) Interlocked.Add(ref bytes, -cost); }
     }
 
+    private void QueueImages()
+    {
+        // The byte segments are immutable. Do not retain the cache (and all its mod
+        // objects) while the background worker drains them to disk.
+        var segments = images.ToArray();
+        var directory = folder;
+        var identity = key;
+        Volatile.Write(ref imageWrite, Task.Run(() => WriteImages(directory, identity, segments, exiting.Token)));
+    }
+
+    internal static void WriteImages(string directory, byte[] identity, KeyValuePair<long, ArraySegment<byte>>[] segments, CancellationToken token)
+    {
+        string path = Path.Combine(directory, "textures");
+        string temp = path + "." + Guid.NewGuid().ToString("N");
+        try {
+            Directory.CreateDirectory(directory);
+            try {
+                using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 65536)) {
+                    file.Write(identity);
+                    file.Position = 64;
+                    using var checksum = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    Span<byte> header = stackalloc byte[12];
+                    foreach (var (id, image) in segments) {
+                        if (token.IsCancellationRequested) return;
+                        BinaryPrimitives.WriteInt64LittleEndian(header, id);
+                        BinaryPrimitives.WriteInt32LittleEndian(header[8..], image.Count);
+                        checksum.AppendData(header);
+                        file.Write(header);
+                        checksum.AppendData(image.AsSpan());
+                        file.Write(image.AsSpan());
+                    }
+                    file.Position = 32;
+                    file.Write(checksum.GetHashAndReset());
+                }
+                if (!token.IsCancellationRequested) File.Move(temp, path, true);
+            }
+            finally { File.Delete(temp); }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+            FastLoad.Mark("Cannot save prepared textures; continuing without an updated texture cache.");
+        }
+    }
+
     public static void Finish()
     {
         var cache = Current;
@@ -341,6 +415,7 @@ public sealed class StartupCache
             if (!page.Children.Any()) throw new InvalidOperationException("Bestiary page failed to initialize");
             FastLoad.Mark(deferred ? "Deferred bestiary controls verified" : "Bestiary previously opened by mod");
         }
+        cache.Registration?.Finish();
         cache.Hooks?.Finish(cache);
         try { cache.snapshot?.Finish(cache.folder); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
@@ -348,18 +423,10 @@ public sealed class StartupCache
         }
         cache.Prediction?.Finish(cache);
         HookPlan.Finish();
-        if (cache.dirty != 0) {
-            using var data = new MemoryStream(cache.bytes);
-            using var writer = new BinaryWriter(data);
-            foreach (var (id, image) in cache.images) {
-                writer.Write(id);
-                writer.Write(image.Count);
-                writer.Write(image.AsSpan());
-            }
-            cache.Save("textures", data.GetBuffer().AsSpan(0, (int)data.Length));
-        }
+        if (cache.dirty != 0) cache.QueueImages();
         FastLoad.Mark($"Startup reuse: {cache.indexes}/{cache.ids.Count} type indexes, {cache.hits} texture reads, {cache.images.Count} prepared textures");
         FastLoad.Mark($"Direct registrations: {Registrar.Count}");
         FastLoad.Mark($"Manifest: {PackIndex.Restored} assemblies, {PackIndex.Indexed} method selections");
+        WorldEntry.WatchMenu();
     }
 }

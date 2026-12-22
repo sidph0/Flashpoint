@@ -21,6 +21,67 @@ public static class ContentDatabase
     private static int items, npcs, projectiles;
     internal static bool HasProgram(Type type) => Rows.ContainsKey(type);
     private static volatile bool active;
+    // The four pinned base Texture getters have the same operation. Compile
+    // their shared folder once per run of neighbouring types. Name is still a
+    // virtual read on *every* call, including the second one for an item flame.
+    private static volatile TextureRoute route;
+    private sealed class TextureRoute
+    {
+        internal readonly int Thread = Environment.CurrentManagedThreadId;
+        internal string Namespace, Folder, Qualifier, Name, Primary, Suffix, Alternate, Relative;
+    }
+
+    // CleanPath is called by the request and again by content source probes.
+    // On Windows every other operation in its pinned body requires a dot.
+    public static string CleanTexturePath(string path) =>
+        active && Path.DirectorySeparatorChar == '\\' && !string.IsNullOrEmpty(path) && !path.Contains('.')
+            ? path.Replace('/', '\\') : null;
+    public static string TexturePath(string ns, string name)
+    {
+        if (!active || string.IsNullOrEmpty(ns) || string.IsNullOrEmpty(name) || name.Contains('.'))
+            return string.Concat(ns, ".", name).Replace('.', '/');
+        var current = route;
+        if (current == null || current.Thread != Environment.CurrentManagedThreadId)
+            return string.Concat(ns, ".", name).Replace('.', '/');
+        if (current.Namespace != ns) {
+            string folder = ns.Replace('.', '/') + "/";
+            int separator = folder.AsSpan().IndexOfAny('/', ' ', ':');
+            current.Namespace = ns;
+            current.Folder = folder;
+            current.Qualifier = folder[..separator];
+            current.Name = null;
+        }
+        if (current.Name != name) {
+            current.Name = name;
+            current.Primary = current.Folder + name;
+            current.Alternate = current.Relative = null;
+        }
+        return current.Primary;
+    }
+
+    public static string TextureVariant(string path, string suffix)
+    {
+        if (path == null || route is not { } current || current.Thread != Environment.CurrentManagedThreadId || !ReferenceEquals(path, current.Primary)) return path + suffix;
+        if (current.Alternate == null || current.Suffix != suffix) {
+            current.Suffix = suffix;
+            current.Alternate = path + suffix;
+            current.Relative = null;
+        }
+        return current.Alternate;
+    }
+
+    // A nested request or a texture override can replace the current path.
+    // Reuse only an exact match. Never cache HasAsset, rejection or source
+    // decisions; the live request still sees pack overrides and custom readers.
+    public static bool SplitTexture(string path, ref string mod, ref string asset, char[] separators)
+    {
+        if (path == null || route is not { } current || current.Thread != Environment.CurrentManagedThreadId || separators is not ['/', ' ', ':']) return false;
+        bool candidate = ReferenceEquals(path, current.Alternate);
+        if (!candidate && !ReferenceEquals(path, current.Primary)) return false;
+        mod = current.Qualifier;
+        asset = candidate ? (current.Relative ??= path[(mod.Length + 1)..]) : path[(mod.Length + 1)..];
+        return true;
+    }
     // GetDetourInfo creates a trampoline even for methods without hooks. Check
     // the pinned runtime's existing states without creating thousands of them.
     private static readonly System.Collections.IDictionary Detours = (System.Collections.IDictionary)
@@ -88,8 +149,11 @@ public static class ContentDatabase
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
         foreach (var type in mod.GetTypes()) {
+            // Public literal overrides are a subset of the typed compiler's
+            // straight-line stores. Don't walk or resolve those bodies twice.
+            if (type.IsPublic || type.HasGenericParameters || type.IsAbstract) continue;
             var entity = EntityType(type.BaseType?.FullName);
-            if (entity == null || type.HasGenericParameters || type.IsAbstract) continue;
+            if (entity == null) continue;
             foreach (var method in type.Methods) {
                 if (method.Name != "SetDefaults" || !method.IsVirtual || method.IsNewSlot || method.HasParameters ||
                     !method.HasBody || method.Body.HasExceptionHandlers || method.IsSynchronized) continue;
@@ -119,9 +183,6 @@ public static class ContentDatabase
                     row.Add((field.MetadataToken, value));
                 }
                 if (i != il.Count - 1 || row.Count == 0 || il[i-1].OpCode != OpCodes.Stfld) continue;
-                // Typed programs always take precedence, including during audit.
-                // Do not emit a second copy or resolve the same callback twice.
-                if (type.IsPublic && PackPrograms.Eligible(type, method)) continue;
                 writer.Write(method.MetadataToken.ToInt32());
                 writer.Write(usesPrice);
                 writer.Write(row.Count);
@@ -130,6 +191,8 @@ public static class ContentDatabase
         }
         StartupCache.Current.Save(Forge.Slot(file) + ".defaults", stream.GetBuffer().AsSpan(0, (int)stream.Length), key);
     }
+
+    internal static void BeginRoutes() => route = new TextureRoute();
 
     internal static void Bind(Assembly mod, TmodFile file, byte[] key)
     {
@@ -192,6 +255,7 @@ public static class ContentDatabase
     {
         PackPrograms.Finish();
         active = false;
+        route = default;
         if (Rows.IsEmpty) return;
         FastLoad.Mark($"Snapshot defaults: {Rows.Count} types; restored {items} items, {npcs} NPCs, {projectiles} projectiles");
         Rows.Clear();

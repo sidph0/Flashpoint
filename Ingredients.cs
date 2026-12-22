@@ -16,13 +16,14 @@ public static class Ingredients
     private static readonly System.Reflection.MethodInfo Disabled = typeof(Recipe).GetMethod("get_Disabled");
     private static readonly bool Audit = Environment.GetCommandLineArgs().Contains("-auditload");
 
-    private static byte[] InputKey(out int length, out int ingredients)
+    private static byte[] InputKey(out int length, out int ingredients, int[] starts = null)
     {
         var values = new List<int>(Recipe.numRecipes * 12);
         values.Add(Recipe.numRecipes);
         ingredients = 0;
         for (int i = 0; i < Recipe.numRecipes; ++i) {
             var recipe = Main.recipe[i];
+            if (starts != null) starts[i] = ingredients;
             values.Add(recipe.Disabled ? 1 : 0);
             values.Add(recipe.requiredItem.Count);
             ingredients += recipe.requiredItem.Count;
@@ -87,22 +88,22 @@ public static class Ingredients
         bindings = null;
         if (GlobalPlan.Control || !FixedPack.Active() || StartupCache.Current == null || PackPrograms.Hooked(GroupId) ||
             PackPrograms.Hooked(Disabled) || !StandardGroups()) return false;
-        var key = InputKey(out int length, out int count);
+        var starts = new int[Recipe.numRecipes];
+        var key = InputKey(out int length, out int count, starts);
         var cache = StartupCache.Current;
         var bytes = cache.Read("ingredients", length, key);
         bool reuse = bytes?.Length == count * sizeof(int);
-        if (!reuse) bytes = GC.AllocateUninitializedArray<byte>(count * sizeof(int));
-        var results = MemoryMarshal.Cast<byte, int>(bytes);
-        var starts = new int[Recipe.numRecipes];
-        int pos = 0;
-        for (int i = 0; i < starts.Length; ++i) {
-            var recipe = Main.recipe[i];
-            starts[i] = pos;
-            if (reuse && !Audit) { pos += recipe.requiredItem.Count; continue; }
-            foreach (var item in recipe.requiredItem) {
-                int value = BindGroup(recipe, item.type);
-                if (reuse && value != results[pos]) throw new InvalidOperationException("Ingredient program differs");
-                results[pos++] = value;
+        if (!reuse || Audit) {
+            if (!reuse) bytes = GC.AllocateUninitializedArray<byte>(count * sizeof(int));
+            var results = MemoryMarshal.Cast<byte, int>(bytes);
+            int pos = 0;
+            for (int i = 0; i < starts.Length; ++i) {
+                var recipe = Main.recipe[i];
+                foreach (var item in recipe.requiredItem) {
+                    int value = BindGroup(recipe, item.type);
+                    if (reuse && value != results[pos]) throw new InvalidOperationException("Ingredient program differs");
+                    results[pos++] = value;
+                }
             }
         }
         if (!reuse) cache.Save("ingredients", bytes, key);

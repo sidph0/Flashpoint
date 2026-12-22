@@ -210,6 +210,52 @@ public static class Standby
     private static bool sleeping;
     private static float volume;
     private static readonly string Host = HostKey(Environment.GetCommandLineArgs());
+    private static string[] sources;
+    private static byte[] loaded;
+
+    internal static void Capture(TmodFile[] files)
+    {
+        if (Host == null || Main.dedServ) return;
+        var profile = ServerProfiles.Folder;
+        string configs = Path.Combine(profile ?? Program.SavePath, "ModConfigs");
+        var paths = new List<string> { ModLoader.ModPath, configs, Path.Combine(configs, "Server"),
+            Path.Combine(profile ?? ModLoader.ModPath, "enabled.json") };
+        if (profile != null) {
+            paths.Add(Path.Combine(profile, "server.json"));
+            if (FixedPack.Active()) paths.Add(Path.Combine(AppContext.BaseDirectory, "FixedPacks", Path.GetFileName(profile), "pack.json"));
+        }
+        foreach (var file in files)
+            if (!string.Equals(Path.GetDirectoryName(file.path), ModLoader.ModPath, StringComparison.OrdinalIgnoreCase)) paths.Add(file.path);
+        sources = paths.ToArray();
+        loaded = Stamp(sources);
+    }
+
+    // Do not reload mods in a running fixed client. Changed inputs require a new
+    // process. The server's live validation still runs on every join.
+    internal static byte[] Stamp(string[] paths)
+    {
+        using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+        void Include(string path) {
+            var info = new FileInfo(path);
+            hash.AppendData(System.Text.Encoding.UTF8.GetBytes(info.FullName));
+            if (!info.Exists) { hash.AppendData(new byte[] { 0 }); return; }
+            hash.AppendData(BitConverter.GetBytes(info.Length));
+            hash.AppendData(BitConverter.GetBytes(info.LastWriteTimeUtc.Ticks));
+            if (info.Extension.Equals(".json", StringComparison.OrdinalIgnoreCase)) {
+                using var stream = info.OpenRead();
+                hash.AppendData(System.Security.Cryptography.SHA256.HashData(stream));
+            }
+        }
+        try {
+            foreach (var path in paths) {
+                if (!Directory.Exists(path)) { Include(path); continue; }
+                foreach (var file in Directory.EnumerateFiles(path, "*.tmod").Order(StringComparer.Ordinal)) Include(file);
+                foreach (var file in Directory.EnumerateFiles(path, "*.json").Order(StringComparer.Ordinal)) Include(file);
+            }
+            return hash.GetHashAndReset();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return null; }
+    }
 
     // Only plain menu launches are reusable. Join, build, debug, modpack and
     // server arguments must never be dropped or forwarded to another process.
@@ -248,6 +294,11 @@ public static class Standby
                 try { handle = process.MainWindowHandle; }
                 catch (InvalidOperationException) { continue; } // Another process exited during enumeration.
                 if (handle == IntPtr.Zero || GetProp(handle, Host) != process.Id || !IsIconic(handle)) continue;
+                // Ask the sleeping client to verify its own actual paths. The new
+                // process has not initialized tML's save directory or Workshop yet.
+                using var reply = new EventWaitHandle(false, EventResetMode.AutoReset, Host + "." + Environment.ProcessId);
+                if (!SetProp(handle, Host + ".check", Environment.ProcessId)) continue;
+                if (!reply.WaitOne(1500) || GetProp(handle, Host) != process.Id || !IsIconic(handle)) continue;
                 if (!ShowWindowAsync(handle, 9)) continue; // SW_RESTORE
                 SetForegroundWindow(handle);
                 return true;
@@ -274,15 +325,27 @@ public static class Standby
             if (minimized) {
                 volume = SoundEffect.MasterVolume;
                 SoundEffect.MasterVolume = 0;
-                if (Host != null) SetProp(window, Host, Environment.ProcessId);
+                if (loaded != null) SetProp(window, Host, Environment.ProcessId);
             }
             else {
-                if (Host != null) RemoveProp(window, Host);
+                if (Host != null) {
+                    RemoveProp(window, Host);
+                    RemoveProp(window, Host + ".check");
+                }
                 SoundEffect.MasterVolume = volume;
                 game.ResetElapsedTime();
             }
             sleeping = minimized;
             FastLoad.Mark(sleeping ? "Standby entered" : "Standby resumed");
+        }
+        if (sleeping && loaded != null) {
+            var requester = RemoveProp(window, Host + ".check");
+            if (requester != IntPtr.Zero) {
+                if (!loaded.AsSpan().SequenceEqual(Stamp(sources))) RemoveProp(window, Host);
+                if (EventWaitHandle.TryOpenExisting(Host + "." + requester, out var reply)) {
+                    using (reply) reply.Set();
+                }
+            }
         }
         return sleeping;
     }
@@ -290,7 +353,7 @@ public static class Standby
     public static bool SkipDraw()
     {
         if (!sleeping) return false;
-        Thread.Sleep(80);
+        Thread.Sleep(160);
         return true;
     }
 }

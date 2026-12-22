@@ -13,7 +13,7 @@ public static class RecipePlan
 {
     // The pinned factory carries declarations, never numeric mod IDs or live recipes.
     // Only complete, straight-line CreateRecipe(...).Add...().Register() chains qualify.
-    private const string Resource = "Flashpoint.Recipes";
+    internal const string Resource = "Flashpoint.Recipes";
     private enum Kind : byte { Create, Item, ModItem, Tile, ModTile, Group, NamedGroup, GroupField, Condition, Disable, Sort, Register }
     private readonly record struct Step(Kind Op, int Value = 0, int Stack = 0, object Target = null);
     private sealed record Program(MethodInfo Method, Step[] Steps);
@@ -125,48 +125,61 @@ public static class RecipePlan
         if (stream.Length != 0) owner.Module.Resources.Add(new EmbeddedResource(Resource, Mono.Cecil.ManifestResourceAttributes.Private, stream.ToArray()));
     }
 
-    internal static void Bind(Assembly mod, HashSet<Type> valid) => ReadPrograms(mod, FactoryCompiler.Helpers(mod).Assembly, valid);
-
-    private static void ReadPrograms(Assembly mod, Assembly factories, HashSet<Type> valid)
+    internal sealed class Declarations
     {
-        using var stream = factories.GetManifestResourceStream(Resource);
-        if (stream == null) return;
-        using var reader = new BinaryReader(stream);
-        var module = mod.ManifestModule;
-        var types = new HashSet<int>();
-        foreach (var type in valid) if (type.Module == module) types.Add(type.MetadataToken);
-        var calls = new Dictionary<int, Delegate>();
-        while (stream.Position < stream.Length) {
-            bool enabled = types.Contains(reader.ReadInt32());
-            int token = reader.ReadInt32();
-            var steps = new Step[reader.Read7BitEncodedInt()];
-            for (int i = 0; i < steps.Length; i++) {
-                Kind op = (Kind)reader.ReadByte();
-                int id = reader.Read7BitEncodedInt(), count = reader.Read7BitEncodedInt();
-                object target = null;
-                if (op == Kind.NamedGroup) target = reader.ReadString();
-                else if (op is Kind.GroupField or Kind.Condition) {
-                    int owner = op == Kind.GroupField ? reader.ReadInt32() : 0;
-                    enabled &= owner == 0 || types.Contains(owner);
-                    if (enabled) target = module.ResolveField(id);
-                }
-                else if (op is Kind.ModItem or Kind.ModTile) {
-                    enabled &= types.Contains(reader.ReadInt32());
-                    if (!enabled) continue;
-                    if (!calls.TryGetValue(id, out var invoke)) {
-                        var method = (MethodInfo)module.ResolveMethod(id);
-                        invoke = op == Kind.ModItem ? method.CreateDelegate<Func<Recipe, int, Recipe>>() : method.CreateDelegate<Func<Recipe, Recipe>>();
-                        calls.Add(id, invoke);
+        private readonly List<(int Type, int Method, Step[] Steps, int[] Owners)> rows = new();
+
+        internal Declarations(BinaryReader reader, int length)
+        {
+            long end = reader.BaseStream.Position + length;
+            while (reader.BaseStream.Position < end) {
+                int type = reader.ReadInt32(), method = reader.ReadInt32();
+                var steps = new Step[reader.Read7BitEncodedInt()];
+                List<int> owners = null;
+                for (int i = 0; i < steps.Length; i++) {
+                    Kind op = (Kind)reader.ReadByte();
+                    int id = reader.Read7BitEncodedInt(), count = reader.Read7BitEncodedInt();
+                    string name = op == Kind.NamedGroup ? reader.ReadString() : null;
+                    if (op is Kind.GroupField or Kind.ModItem or Kind.ModTile) {
+                        int owner = reader.ReadInt32();
+                        if (owner != 0) (owners ??= new()).Add(owner);
                     }
-                    target = invoke;
+                    steps[i] = new(op, id, count, name);
                 }
-                steps[i] = new(op, id, count, target);
+                rows.Add((type, method, steps, owners?.ToArray()));
             }
-            if (!enabled) continue;
-            var callback = (MethodInfo)module.ResolveMethod(token);
-            Programs.TryAdd(callback.DeclaringType, new(callback, steps));
+            if (reader.BaseStream.Position != end) throw new InvalidDataException("Recipe section crossed resource boundary");
+        }
+
+        internal void Bind(Assembly mod, HashSet<Type> valid)
+        {
+            var module = mod.ManifestModule;
+            var types = new HashSet<int>(valid.Count);
+            foreach (var type in valid) if (type.Module == module) types.Add(type.MetadataToken);
+            var calls = new Dictionary<int, Delegate>();
+            foreach (var (type, token, steps, owners) in rows) {
+                if (!types.Contains(type) || (owners != null && !types.IsSupersetOf(owners))) continue;
+                for (int i = 0; i < steps.Length; i++) {
+                    var step = steps[i];
+                    if (step.Op is Kind.GroupField or Kind.Condition)
+                        steps[i] = step with { Target = module.ResolveField(step.Value) };
+                    else if (step.Op is Kind.ModItem or Kind.ModTile) {
+                        if (!calls.TryGetValue(step.Value, out var invoke)) {
+                            var method = (MethodInfo)module.ResolveMethod(step.Value);
+                            invoke = step.Op == Kind.ModItem ? method.CreateDelegate<Func<Recipe, int, Recipe>>() : method.CreateDelegate<Func<Recipe, Recipe>>();
+                            calls.Add(step.Value, invoke);
+                        }
+                        steps[i] = step with { Target = invoke };
+                    }
+                }
+                var callback = (MethodInfo)module.ResolveMethod(token);
+                Programs.TryAdd(callback.DeclaringType, new(callback, steps));
+            }
         }
     }
+
+    public static bool UseVanillaDeclarations() => FixedPack.Active() && !GlobalPlan.Control &&
+        !PackPrograms.Hooked(((Action)Recipe.SetupRecipes).Method);
 
     // Enter at the loader's original callback, preserving CurrentMod, aggregation,
     // registration order, engine validation and mod-supplied recipe detours.

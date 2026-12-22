@@ -56,8 +56,10 @@ public static class HookPlan
 
     internal static void Bind(Assembly assembly, TmodFile file, byte[] key)
     {
+        if (FixedPack.Active()) PlayerLinks.Bind(assembly);
         if (assembly.ManifestModule.ModuleVersionId == CalamityPlan.Version) {
             CalamityPlan.Bind(assembly, file, key);
+            if (FixedPack.Active()) NativeCells.BindLava(assembly);
             return;
         }
         if (assembly.ManifestModule.ModuleVersionId != Version) return;
@@ -81,32 +83,49 @@ public static class HookPlan
             Plans.Add(assembly, new Plan(edit, capture, BitConverter.ToInt32(bytes, 8)));
     }
 
-    private static int mixed, fallback;
+    private static int mixed, fallback, single, singleFallback, native;
 
     public static MethodInfo GenerateApplied(MonoMod.Utils.DynamicMethodDefinition body, int edits, MethodBase target)
     {
-        if (edits < 2 || !FixedPack.Active() || StartupCache.Current?.Hooks == null) return CalamityPlan.Generate(body);
+        if (edits < 2 && (TempestPlan.Applied(body) ?? CalamityPlan.Applied(body)) is { } prepared) return prepared;
+        if (edits == 0 || StartupCache.Current?.Hooks == null || !FixedPack.Active()) return body.Generate();
         // All callbacks have run on this exact body. The compiler binds their
         // live operands, including this process's captures and delegate cells.
-        var compiled = MixedCompiler.Compile(body);
-        if (compiled == null) Interlocked.Increment(ref fallback);
-        else Interlocked.Increment(ref mixed);
+        var state = CalamityPlan.State(body) ?? TempestRegistration.Select(target, edits) ?? NativeCells.Select(target, edits);
+        // For small single edits MonoMod's stock emitter is cheaper than
+        // walking the complete control-flow graph and rebuilding tokens.
+        if (edits == 1 && state == null && body.Definition.Body.Instructions.Count < 128) return body.Generate();
+        var compiled = MixedCompiler.Compile(body, state);
+        if (compiled != null && state != null && (compiled == state || compiled.Name == state.Name)) {
+            Interlocked.Increment(ref native);
+            FastLoad.Mark($"Native IL state: {target.DeclaringType?.FullName}.{target.Name} ({edits} edits)");
+            return compiled;
+        }
+        if (edits == 1) {
+            if (compiled == null) Interlocked.Increment(ref singleFallback);
+            else Interlocked.Increment(ref single);
+        } else {
+            if (compiled == null) Interlocked.Increment(ref fallback);
+            else Interlocked.Increment(ref mixed);
+        }
         if (LoadProfile.Audit)
-            FastLoad.Mark($"Mixed IL {(compiled == null ? "fallback" : "compiled")}: {target.DeclaringType?.FullName}.{target.Name} ({edits} edits)");
+            FastLoad.Mark($"{(edits == 1 ? "Single" : "Mixed")} IL {(compiled == null ? "fallback" : "compiled")}: {target.DeclaringType?.FullName}.{target.Name} ({edits} edits)");
         return compiled ?? body.Generate();
     }
 
     internal static void Finish()
     {
-        FastLoad.Mark($"Hook transactions: {HookBatch.Count} committed; mixed IL: {mixed} compiled, {fallback} stock fallbacks");
-        mixed = fallback = 0;
+        FastLoad.Mark($"Native hook links: {NativeLink.Bindings} adapters, {NativeLink.Redirects} redirects");
+        FastLoad.Mark($"Hook transactions: {HookBatch.Count} committed; mixed IL: {mixed} compiled, {fallback} stock fallbacks; single IL: {single} compiled, {singleFallback} stock fallbacks; {native} native states");
+        mixed = fallback = single = singleFallback = native = 0;
+        MixedCompiler.Clear();
     }
     public static MonoMod.Utils.DynamicMethodDefinition Editable(MonoMod.Utils.DynamicMethodDefinition source, object state) =>
-        CalamityPlan.Editable(source, state);
+        TempestPlan.Editable(source) ?? CalamityPlan.Editable(source, state);
 
     public static void Invoke(ILContext context, ILContext.Manipulator apply)
     {
-        if (CalamityPlan.TryApply(context, apply)) return;
+        if (TempestPlan.Invoke(context, apply) || CalamityPlan.TryApply(context, apply)) return;
         if (apply.Target == null && LightEdits.TryGetValue(apply.Method.Module.Assembly, out var lights) &&
             lights.FirstOrDefault(entry => entry.Edit == apply.Method) is { } light &&
             apply.GetInvocationList().Length == 1 && !PackPrograms.Hooked(light.Edit)) {

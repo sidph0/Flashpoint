@@ -26,10 +26,14 @@ public static class ResourcePlan
     private static StartupCache session;
     private const string Slot = "hunt-texture-wait";
     private static readonly Guid Hunt = new("ad57718c-6e23-45a7-8f32-04dd69a57e11");
+    private const string HuntSlot = "hunt-immediate";
+    private const string TextureRoot = "Assets/Textures/";
 
     internal static void Compile(ModuleDefinition assembly, TmodFile file, byte[] key)
     {
         var cache = StartupCache.Current;
+        if (assembly.Mvid == Hunt && cache.Read(HuntSlot, 16 << 10, key) == null)
+            cache.Save(HuntSlot, CompileHunt(assembly, file), key);
         string slot = Forge.Slot(file) + ".demand";
         if (cache.Read(slot, 4 << 20, key) != null) return;
         var available = AssetIndex.For(file).Textures.Select(e => e.Name[..^7]).ToHashSet(StringComparer.Ordinal);
@@ -68,47 +72,130 @@ public static class ResourcePlan
     internal static void Bind(Mod mod, TmodFile file, StartupCache cache)
     {
         if (!FixedPack.Active()) return;
-        // This version redirects Content/ and Common/ only. Its physical Assets/
-        // paths pass unchanged through the wrapper. Still respect pack overrides.
-        if (mod.Code.ManifestModule.ModuleVersionId == Hunt &&
-            mod.RootContentSource?.GetType().FullName == "CalamityHunt.Common.Utilities.SmartContentSource") {
+        if (mod.Code.ManifestModule.ModuleVersionId == Hunt && mod.RootContentSource?.GetType() is { } source &&
+            source.Assembly == mod.Code && source.FullName == "CalamityHunt.Common.Utilities.SmartContentSource") {
+            var plan = cache.Read(HuntSlot, 16 << 10, Forge.Key(file));
+            if (plan is { Length: > 0 } && plan.Length % sizeof(int) == 0) {
+                // The pinned set totals 65 MiB. The old 32 MiB cap admitted only
+                // 31 of 159 immediate assets, leaving many one-frame waits.
+                PrefetchHunt(mod, file, plan, Math.Min(cache.AssetBudget / 2, 72 << 20));
+                return;
+            }
             session = cache;
             var profile = cache.Read(Slot, sizeof(int));
             waitMs = profile?.Length == sizeof(int) ? BitConverter.ToInt32(profile) : 0;
             if (waitMs >= 100) Prefetch(mod, file);
         }
         if (mod.RootContentSource is not TModContentSource) return;
-        // Recipe Browser enumerates NPC defaults during the first world tick.
-        // Fargo asks synchronously for recolors then; queue the textures only,
-        // leaving its mode/config tests and sprite-table changes at the live call.
-        if (mod.Name == "FargowiltasSouls" && cache.AssetBudget >= 64 << 20) {
-            const string folder = "Assets/Textures/EModeResprites/";
-            int budget = 64 << 20;
-            foreach (var entry in AssetIndex.For(file).Textures) {
-                if (entry.Length > budget || !entry.Name.StartsWith(folder, StringComparison.Ordinal)) continue;
-                string name = entry.Name[..^7];
-                if (name.AsSpan(folder.Length).StartsWith("Gore_") || !Presentation.IsRootAsset(mod, name)) continue;
-                mod.Assets.Request<Texture2D>(name, AssetRequestMode.AsyncLoad);
-                budget -= entry.Length;
-            }
-            FastLoad.Mark($"Queued {(64 << 20) - budget} bytes of first-world recolors");
-        }
-        var data = cache.Read(Forge.Slot(file) + ".demand", 4 << 20, Forge.Key(file));
-        if (data == null || data.Length == 0) return;
+        if (mod.Name == "FargowiltasSouls" && cache.AssetBudget >= 64 << 20)
+            WorldEntry.StageRecolors(mod, AssetIndex.For(file).Textures);
+        var rows = cache.Registration?.TakeDemand(file) ?? ReadDemand(cache, Forge.Slot(file), Forge.Key(file));
+        if (rows == null) return;
         var byToken = AssemblyManager.GetLoadableTypes(mod.Code).ToDictionary(t => t.MetadataToken);
-        using var reader = new BinaryReader(new MemoryStream(data, false));
-        while (reader.BaseStream.Position < data.Length) {
-            int token = reader.ReadInt32();
-            int count = reader.ReadInt32();
-            var set = new List<string>();
-            for (int i = 0; i < count; i++) {
-                string path = reader.ReadString();
-                if (!file.HasFile(path + ".rawimg")) continue;
-                set.Add(path);
-            }
-            if (set.Count != 0 && byToken.TryGetValue(token, out var type)) demand[type] = new Batch(mod, set.ToArray());
+        foreach (var (token, paths) in rows) {
+            int valid = 0;
+            foreach (string path in paths)
+                if (file.HasFile(path + ".rawimg")) paths[valid++] = path;
+            if (valid != 0 && byToken.TryGetValue(token, out var type))
+                demand[type] = new Batch(mod, valid == paths.Length ? paths : paths[..valid]);
         }
         groups++;
+    }
+
+    internal static List<(int Token, string[] Paths)> ReadDemand(StartupCache cache, string slot, byte[] key)
+    {
+        using var data = cache.OpenSection(slot + ".demand", 4 << 20, key);
+        if (data == null || data.Length == 0) return null;
+        using var reader = new BinaryReader(data);
+        var rows = new List<(int, string[])>();
+        while (data.Position < data.Length) {
+            int token = reader.ReadInt32();
+            int count = reader.ReadInt32();
+            if ((uint)count > data.Length - data.Position) throw new InvalidDataException("Invalid texture path count");
+            var paths = new string[count];
+            for (int i = 0; i < count; i++) paths[i] = reader.ReadString();
+            rows.Add((token, paths));
+        }
+        return rows;
+    }
+
+    // SmartContentSource maps Content/ to Assets/Textures/ *after* ReLogic's
+    // cache lookup. Complement redirected offsets so the prefetch and the real
+    // synchronous call use exactly the same logical key, not two GPU assets.
+    private static byte[] CompileHunt(ModuleDefinition assembly, TmodFile file)
+    {
+        var entries = AssetIndex.Entries(file);
+        var offsets = new HashSet<int>();
+        bool Texture(string path, bool redirect = false) {
+            if (!entries.TryGetValue(path + ".rawimg", out var entry)) return false;
+            offsets.Add(redirect ? ~entry.Offset : entry.Offset);
+            return true;
+        }
+        foreach (var type in assembly.GetTypes()) {
+            bool directory = type.FullName is "CalamityHunt.AssetDirectory/Textures" or "CalamityHunt.AssetDirectory/Textures/Goozma"
+                or "CalamityHunt.AssetDirectory/Textures/AuricSouls" or "CalamityHunt.AssetDirectory/Effects";
+            foreach (var method in type.Methods) {
+                if (method.Name != (directory ? ".cctor" : "Load") || !method.HasBody) continue;
+                foreach (var op in method.Body.Instructions) {
+                    if (op.OpCode != OpCodes.Ldstr) continue;
+                    string value = (string)op.Operand;
+                    if (directory && op.Previous?.Operand is FieldReference field && field.Name is "AssetPath" or "GoozmaPrefix") {
+                        string path = (field.Name == "AssetPath" ? "Assets/" : TextureRoot + "NPCs/Bosses/GoozmaBoss/") + value;
+                        if (type.Name == "Effects") {
+                            if (entries.TryGetValue(path + ".fxc", out var effect) || entries.TryGetValue(path + ".xnb", out effect))
+                                offsets.Add(effect.Offset);
+                        } else if (op.Next?.Next?.Operand is MethodReference call && call.Name == "RequestArrayTotalImmediate") {
+                            for (int i = 0; Texture(path + i); i++) { }
+                        } else if (value == "Projectiles/FusionRay_") {
+                            for (int i = 0; i < 4; i++) Texture(path + i);
+                        } else Texture(path);
+                    } else if (type.Name == "FlyingSlimeLoader") {
+                        Texture(TextureRoot + "Extra/FlyingSlimes/Flying" + value);
+                    } else if (op.Previous?.Operand is MethodReference getter && getter.Name == "get_Texture" &&
+                        type.FullName.StartsWith("CalamityHunt.Content.", StringComparison.Ordinal)) {
+                        string path = TextureRoot + type.FullName["CalamityHunt.Content.".Length..].Replace('.', '/') + value;
+                        if (op.Next?.Next?.Operand is MethodReference request && request.Name == "RequestImmediate") Texture(path, true);
+                        else if (type.Name == "GoomoireSuck" && value == "Laser") Texture(path + (op.Next.OpCode == OpCodes.Ldc_I4_0 ? "0" : "1"), true);
+                    }
+                }
+            }
+        }
+        using var data = new MemoryStream();
+        using var writer = new BinaryWriter(data);
+        foreach (int offset in offsets.OrderBy(o => AssetIndex.AtOffset(file, o < 0 ? ~o : o).Length)) writer.Write(offset);
+        return data.ToArray();
+    }
+
+    private static string HuntPath(string entry, bool redirect)
+    {
+        if (entry.StartsWith(TextureRoot, StringComparison.Ordinal) && entry.EndsWith(".rawimg", StringComparison.Ordinal))
+            return redirect ? "Content/" + entry[TextureRoot.Length..^7] : entry[..^7];
+        if (!redirect && entry.StartsWith("Assets/Effects/", StringComparison.Ordinal) &&
+            (entry.EndsWith(".fxc", StringComparison.Ordinal) || entry.EndsWith(".xnb", StringComparison.Ordinal))) return entry[..^4];
+        return null;
+    }
+
+    private static void PrefetchHunt(Mod mod, TmodFile file, byte[] plan, int budget)
+    {
+        var readers = AssetPrediction.Readers(mod.Assets);
+        if (readers == null) return;
+        int queued = 0;
+        for (int i = 0; i < plan.Length; i += sizeof(int)) {
+            int offset = BitConverter.ToInt32(plan, i);
+            var entry = AssetIndex.AtOffset(file, offset < 0 ? ~offset : offset);
+            if (entry == null || entry.Length > budget || HuntPath(entry.Name, offset < 0) is not { } path) continue;
+            string name = AssetPathHelper.CleanPath(path);
+            if (!Presentation.IsRootAsset(mod, name) || mod.RootContentSource.Rejections.IsRejected(name)) continue;
+            string extension = mod.RootContentSource.GetExtension(name);
+            bool texture = extension == ".rawimg";
+            if (extension == null || !entry.Name.EndsWith(extension, StringComparison.Ordinal) ||
+                !AssetPrediction.Supports(readers, extension, texture ? AssetPrediction.Kind.Texture : AssetPrediction.Kind.Shader)) continue;
+            if (texture) mod.Assets.Request<Texture2D>(name, AssetRequestMode.AsyncLoad);
+            else mod.Assets.Request<Effect>(name, AssetRequestMode.AsyncLoad);
+            budget -= entry.Length;
+            queued++;
+        }
+        FastLoad.Mark($"Queued {queued} immediate Calamity Hunt assets");
     }
 
     // Calamity Hunt builds these synchronous paths from prefixes, not literals.

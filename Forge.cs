@@ -75,6 +75,7 @@ public static class Forge
         });
         if (!offline) {
             if (FixedPack.Active() && cache.HasDiscovery) DiscoveryIndex.Bind(file, types, key);
+            FargoRegistration.Prepare(assembly, types);
             HookPlan.Bind(assembly, file, key);
             HookBatch.Bind(assembly, file, key);
             ContentDatabase.Bind(assembly, file, key);
@@ -89,17 +90,21 @@ public static class Forge
         return data;
     }
 
+    internal static Pairs ReadTranslations(StartupCache cache, string slot, byte[] key)
+    {
+        using var data = cache?.OpenSection(slot, 64 * 1024 * 1024, key);
+        if (data == null) return null;
+        using var input = new BinaryReader(data);
+        var result = new Pairs();
+        while (data.Position < data.Length) result.Add((input.ReadString(), input.ReadString()));
+        return result;
+    }
+
     internal static Pairs Translate(TmodFile file, GameCulture culture, Func<TmodFile, GameCulture, Pairs> parse)
     {
         if (!Keys.TryGetValue(file, out var key)) return parse(file, culture);
         string slot = Slot(file) + "." + culture.Name + ".lang";
-        using var data = StartupCache.Current?.OpenSection(slot, 64 * 1024 * 1024, key);
-        if (data != null) {
-            using var input = new BinaryReader(data);
-            var result = new Pairs();
-            while (input.BaseStream.Position < data.Length) result.Add((input.ReadString(), input.ReadString()));
-            return result;
-        }
+        if (ReadTranslations(StartupCache.Current, slot, key) is { } cached) return cached;
         var entries = parse(file, culture);
         if (StartupCache.Current != null) {
             using var stream = new MemoryStream();

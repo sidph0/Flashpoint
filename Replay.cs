@@ -31,19 +31,29 @@ public static class Replay
     }
 
     internal static bool AggregateDetoured => Hooks.Aggregate.IsDetoured;
-    internal static int Applied { get; private set; }
+    internal static bool AutoloadDetoured => Hooks.Dispatch.IsDetoured || Hooks.Standard.IsDetoured;
+    internal static int Applied { get; set; }
+    internal static int Blocks { get; private set; }
 
     internal static void Execute(Mod mod, Type[] types, Registrar.Entry[] batch, HashSet<Type> disabled, Action<Type> fallback)
     {
         List<Exception> errors = null;
+        Registrar.Batch cursor = null;
         for (int i = 0; i < types.Length; i++) {
             var type = types[i];
-            if (disabled?.Contains(type) == true) continue;
+            var entry = batch[i];
             try {
+                if (entry?.Run is { } run) {
+                    cursor ??= new Registrar.Batch(mod, types, disabled, fallback);
+                    cursor.Execute(i, run);
+                    i = cursor.Position - 1;
+                    Blocks++;
+                    continue;
+                }
+                if (disabled?.Contains(type) == true) continue;
                 // An earlier constructor or Load may have installed a hook. Decide
                 // before each operation; never retry an operation that has started.
-                var entry = batch[i];
-                if (entry == null || Hooks.Dispatch.IsDetoured || Hooks.Standard.IsDetoured) {
+                if (entry == null || AutoloadDetoured) {
                     fallback(type);
                     continue;
                 }
@@ -51,7 +61,8 @@ public static class Replay
                 Applied++;
             }
             catch (Exception ex) {
-                ex.Data["contentType"] = type;
+                if (entry?.Run != null) i = cursor.Position;
+                ex.Data["contentType"] = types[i];
                 (errors ??= new()).Add(ex);
             }
         }
@@ -63,11 +74,12 @@ public static class Replay
         Clear();
         Complete = false;
         var cache = StartupCache.Current;
-        cache?.Prediction?.Start(cache);
         Registrar.Reserve();
+        if (FixedPack.Active()) ContentDatabase.BeginRoutes();
         ArrayPreparation.Start();
         if (FixedPack.Active()) GlobalPlan.Begin();
         if (FixedPack.Active() && Audit) Record(cache);
+        cache?.Hooks?.BeginRegistration();
     }
 
     internal static void Record(StartupCache cache)
@@ -82,7 +94,7 @@ public static class Replay
         recording = false;
         previous?.Dispose();
         previous = null;
-        Applied = reused = 0;
+        Blocks = Applied = reused = 0;
         commands.Clear();
         instances.Clear();
         entities.Clear();
@@ -157,7 +169,7 @@ public static class Replay
     public static void Finish(StartupCache cache)
     {
         if (!recording) {
-            if (Applied != 0) FastLoad.Mark($"Compiled registration dispatches: {Applied}");
+            if (Applied != 0) FastLoad.Mark($"Compiled registration dispatches: {Applied}, {Blocks} direct blocks");
             return;
         }
         recording = false;

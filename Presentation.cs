@@ -24,6 +24,8 @@ public static class Presentation
     private static readonly Guid Cursor = new("90870a18-a39d-4b21-ae34-54a3e566d8be");
     private const string Flight = "CalamityMod.UI.FlightBar";
     private const string Constellations = "NoxusBoss.Core.Graphics.TentInterior.ConstellationsRegistry";
+    private const string Eye = "XerocEye";
+    private const string EyePath = "Assets/Textures/Constellations/" + Eye;
     private const string Planet = "NoxusBoss.Content.NPCs.Bosses.Avatar.Projectiles.StolenPlanetoid";
     private const string PlanetPath = "Assets/Textures/Content/NPCs/Bosses/Avatar/Projectiles/StolenPlanetoid_";
     private static readonly string[] Variants = { "Forest", "Desert", "Snow", "Crimson", "Marble", "Ogscule" };
@@ -46,7 +48,13 @@ public static class Presentation
     // -auditload compares these bytes to the original GPU readback path.
     internal static void Compile(Guid version, TmodFile file, byte[] key)
     {
-        if (version != Wrath || StartupCache.Current.Read("planet-maps", 1 << 20, key) != null) return;
+        if (version != Wrath) return;
+        var cache = StartupCache.Current;
+        if (cache.Read("constellations", 1 << 20, key) == null && ReadStars(file) is { } stars) {
+            cache.Save("constellations", stars, key);
+            Console.WriteLine("Forge: prepared XerocEye constellation");
+        }
+        if (cache.Read("planet-maps", 1 << 20, key) != null) return;
         using var data = new MemoryStream();
         using var writer = new BinaryWriter(data);
         foreach (string variant in Variants) {
@@ -97,20 +105,27 @@ public static class Presentation
                 FastLoad.Mark("Deferred flight UI until first draw");
                 return;
             }
-            if (id == Wrath && type.FullName == Constellations && Original(system.Mod, "Assets/Textures/Constellations/XerocEye")) {
+            if (id == Wrath && type.FullName == Constellations && Main.netMode != 2 && CanRestoreStars(system.Mod, type)) {
                 var cache = StartupCache.Current;
+                var file = Loading.FileOf(System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(system.Mod.Code));
+                var key = Forge.Key(file);
                 var geometry = (IDictionary)type.GetField("Constellations").GetValue(null);
-                var saved = cache.Read("constellations", 1 << 20);
-                if (saved != null && !Audit) {
-                    RestoreStars(geometry, saved);
+                var saved = cache.Read("constellations", 1 << 20, key);
+                if (!Audit && saved != null && RestoreStars(geometry, saved)) {
                     FastLoad.Mark("Snapshot restored constellation geometry without GPU readback");
+                } else if (!Audit && Convert.ToHexString(file.Hash) == "D831FD63042672CBCAA5541434F4DEB2451C9127" &&
+                    ReadStars(file) is { } raw && RestoreStars(geometry, raw)) {
+                    cache.Save("constellations", raw, key);
+                    FastLoad.Mark("Prepared XerocEye constellation from packed pixels");
                 } else {
                     system.OnModLoad();
                     var data = Stars(geometry);
-                    var restored = (IDictionary)Activator.CreateInstance(geometry.GetType());
-                    RestoreStars(restored, saved ?? data);
-                    if (!data.AsSpan().SequenceEqual(Stars(restored))) throw new InvalidDataException("Constellation snapshot differs");
-                    cache.Save("constellations", data);
+                    if (Audit) {
+                        var restored = (IDictionary)Activator.CreateInstance(geometry.GetType());
+                        if (!RestoreStars(restored, saved ?? data) || !data.AsSpan().SequenceEqual(Stars(restored)))
+                            throw new InvalidDataException("Constellation snapshot differs");
+                    }
+                    cache.Save("constellations", data, key);
                 }
                 return;
             }
@@ -186,6 +201,7 @@ public static class Presentation
     {
         if (!FixedPack.Active()) return;
         StoragePlan.Prepare(mod.Code, hooks);
+        NoxusRegistration.Prepare(mod.Code, hooks);
         if (mod.Code.ManifestModule.ModuleVersionId == Storage) {
             var build = mod.Code.GetType("MagicStorage.Common.Systems.MagicCache", true).GetMethod("PostSetupRecipes");
             if (!DetourManager.GetDetourInfo(build).IsDetoured) {
@@ -266,37 +282,114 @@ public static class Presentation
             table[Variant(table, i)] = heights;
         }
     }
+
+    private static bool CanRestoreStars(Mod mod, Type type)
+    {
+        const BindingFlags methods = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        string path = AssetPathHelper.CleanPath(EyePath);
+        return mod.RootContentSource?.GetType() == typeof(TModContentSource) && IsRootAsset(mod, path) &&
+            mod.RootContentSource.GetExtension(path) == ".rawimg" && !mod.RootContentSource.Rejections.IsRejected(path) &&
+            AssetPrediction.Readers(mod.Assets) is { } readers && AssetPrediction.Supports(readers, ".rawimg", AssetPrediction.Kind.Texture) &&
+            !type.GetMethods(methods).Any(PackPrograms.Hooked) &&
+            !type.GetNestedTypes(BindingFlags.NonPublic).Any(t => t.GetMethods(methods).Any(PackPrograms.Hooked));
+    }
+
+    private static byte[] ReadStars(TmodFile file)
+    {
+        if (!file.HasFile(EyePath + ".rawimg")) return null;
+        using var input = file.GetStream(EyePath + ".rawimg", true);
+        var pixels = Terraria.ModLoader.IO.ImageIO.ReadRaw(input, out int width, out int height);
+        return CompileStars(pixels, width, height) is { Length: <= 1 << 20 } stars ? stars : null;
+    }
+
+    // This build's registry contains only XerocEye. RawImgReader uploads RGBA
+    // unchanged. Red marks stars; consume green in the private input buffer to
+    // replace List<Point>.Contains without changing DFS discovery or tie order.
+    private static byte[] CompileStars(byte[] rgba, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || (long)width * height * 4 != rgba.Length) return null;
+        var points = new List<Vector2>();
+        var lines = new List<LineSegment>();
+        var pending = new Stack<Point>();
+        var component = new List<Vector2>();
+        void Visit(int x, int y) {
+            if ((uint)x >= width || (uint)y >= height) return;
+            ref byte green = ref rgba[4 * (x + width * y) + 1];
+            if (green == 0) return;
+            green = 0;
+            pending.Push(new Point(x, y));
+            component.Add(new Vector2(x, y));
+        }
+        for (int x = 0; x < width; x++) {
+            for (int y = 0; y < height; y++) {
+                int i = 4 * (x + width * y);
+                if (rgba[i] != 0) points.Add(new Vector2(x, y));
+                if (rgba[i + 1] == 0) continue;
+                component.Clear();
+                Visit(x, y);
+                while (pending.TryPop(out var p))
+                    for (int a = p.X - 1; a <= p.X + 1; a++)
+                        for (int b = p.Y - 1; b <= p.Y + 1; b++) Visit(a, b);
+                if (component.Count <= 3) continue;
+                var center = Vector2.Zero;
+                foreach (var v in component) center += v;
+                center /= component.Count;
+                var ordered = component.OrderBy(v => Vector2.Distance(v, center)).ToArray();
+                int first = Array.FindIndex(ordered, v => Vector2.DistanceSquared(v, center) > 1f);
+                if (first < 0) return null; // Stock First() would throw; leave its diagnostics intact.
+                var start = ordered[first];
+                var end = start;
+                var axis = start - center;
+                foreach (var v in ordered) {
+                    float distance = Vector2.Distance(v, center);
+                    if (Vector2.Dot(v - center, axis) < 0 && distance > Vector2.Distance(end, center)) end = v;
+                    else if (distance > Vector2.Distance(start, center)) start = v;
+                }
+                if (start != Vector2.Zero && end != Vector2.Zero) lines.Add(new LineSegment(start, end));
+            }
+        }
+        return WriteStars(new Vector2(width, height), points, lines);
+    }
+
     private static byte[] Stars(IDictionary table)
+    {
+        var row = table[Eye];
+        var type = row.GetType();
+        return WriteStars((Vector2)type.GetField("Area").GetValue(row),
+            (List<Vector2>)type.GetField("StarPoints").GetValue(row), (List<LineSegment>)type.GetField("Lines").GetValue(row));
+    }
+
+    private static byte[] WriteStars(Vector2 area, List<Vector2> points, List<LineSegment> lines)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
         void Write(Vector2 v) { writer.Write(v.X); writer.Write(v.Y); }
-        foreach (DictionaryEntry row in table) {
-            var type = row.Value.GetType();
-            writer.Write((string)row.Key);
-            Write((Vector2)type.GetField("Area").GetValue(row.Value));
-            var points = (List<Vector2>)type.GetField("StarPoints").GetValue(row.Value);
-            writer.Write(points.Count);
-            foreach (var point in points) Write(point);
-            var lines = (List<LineSegment>)type.GetField("Lines").GetValue(row.Value);
-            writer.Write(lines.Count);
-            foreach (var line in lines) { Write(line.Start); Write(line.End); }
-        }
+        writer.Write(Eye);
+        Write(area);
+        writer.Write(points.Count);
+        foreach (var point in points) Write(point);
+        writer.Write(lines.Count);
+        foreach (var line in lines) { Write(line.Start); Write(line.End); }
         return stream.ToArray();
     }
-    private static void RestoreStars(IDictionary table, byte[] data)
+
+    private static bool RestoreStars(IDictionary table, byte[] data)
     {
+        if (data.Length < 25 || !data.AsSpan().StartsWith("\u0008XerocEye"u8)) return false;
         using var input = new BinaryReader(new MemoryStream(data, false));
+        input.BaseStream.Position = 9;
         Vector2 Read() => new(input.ReadSingle(), input.ReadSingle());
-        while (input.BaseStream.Position < data.Length) {
-            var key = input.ReadString();
-            var area = Read();
-            var points = new List<Vector2>();
-            var lines = new List<LineSegment>();
-            for (int i = input.ReadInt32(); i > 0; i--) points.Add(Read());
-            for (int i = input.ReadInt32(); i > 0; i--) lines.Add(new LineSegment(Read(), Read()));
-            table[key] = Activator.CreateInstance(table.GetType().GenericTypeArguments[1], area, points, lines);
-        }
+        var area = Read();
+        int count = input.ReadInt32();
+        if ((uint)count > (data.Length - 25) / 8) return false;
+        var points = new List<Vector2>(count);
+        for (int i = 0; i < count; i++) points.Add(Read());
+        int segments = input.ReadInt32();
+        if (16L * segments != data.Length - input.BaseStream.Position) return false;
+        var lines = new List<LineSegment>(segments);
+        for (int i = 0; i < segments; i++) lines.Add(new LineSegment(Read(), Read()));
+        table[Eye] = Activator.CreateInstance(table.GetType().GenericTypeArguments[1], area, points, lines);
+        return true;
     }
 
     internal static void Clear()

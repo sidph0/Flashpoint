@@ -22,11 +22,12 @@ using Terraria.ModLoader.Core;
 public sealed class AssetPrediction
 {
     private const int MaxCount = 2048;
-    private enum Kind : byte { Legacy, Texture, Sound, Shader, Font, DynamicFont }
+    internal enum Kind : byte { Legacy, Texture, Sound, Shader, Font, DynamicFont }
     private readonly record struct Candidate(long Id, TmodFile.FileEntry Entry, Kind Type);
     private readonly ConcurrentDictionary<AssetRepository, (int Index, TmodFile File, IContentSource Source, AssetReaderCollection Readers)> owners = new();
     private readonly Dictionary<long, (int Rank, Kind Type)> previous = new();
-    private readonly Dictionary<long, (long Wait, Kind Type)> observed = new();
+    private readonly Dictionary<long, (long Wait, Kind Type, TmodFile.FileEntry Entry)> observed = new();
+    private readonly HashSet<TmodFile.FileEntry> earlyEffects = new();
     private readonly Dictionary<int, List<Candidate>> upcoming = new();
     private readonly HashSet<long> queued = new();
     private Task readAhead;
@@ -98,8 +99,14 @@ public sealed class AssetPrediction
         if (previous.Count == 0 || Terraria.Main.dedServ) return;
         var files = cache.Files.ToArray();
         var warm = Select(files, cache.AssetBudget);
-        if (cache.ReserveImages(warm))
-            readAhead = Task.Run(() => Warm(cache, files, warm));
+        if (!cache.ReserveImages(warm)) return;
+        // Admission and live request order still follow the global wait ranking.
+        // Only independent reads for admitted, compressed textures can move.
+        if (cache.Registration is { } prep) warm.Sort((a, b) => {
+            int due = prep.Deadline((int)(a.Id >> 32)).CompareTo(prep.Deadline((int)(b.Id >> 32)));
+            return due != 0 ? due : previous[a.Id].Rank.CompareTo(previous[b.Id].Rank);
+        });
+        readAhead = Task.Run(() => Warm(cache, files, warm));
     }
 
     // Allocate before any mod's PrepareAssets. A low-wait early mod cannot
@@ -109,26 +116,42 @@ public sealed class AssetPrediction
         var warm = new List<(long, TmodFile.FileEntry)>();
         foreach (var (id, hint) in previous) {
             int index = (int)(id >> 32);
-            if ((uint)index >= files.Length || AssetIndex.AtOffset(files[index], (int)id) is not { Length: > 0 and <= StartupCache.MaxAssetSize } entry) continue;
-            // Charge decoded data, not just the archive's compressed length.
-            // Encoded formats have variable expansion; these are estimates.
-            int factor = Path.GetExtension(entry.Name) switch {
-                ".rawimg" when hint.Type is Kind.Texture or Kind.Legacy && entry.Length >= 12 => 1,
-                ".png" when hint.Type == Kind.Texture => 8,
-                ".wav" when hint.Type == Kind.Sound => 2,
-                ".ogg" or ".mp3" when hint.Type == Kind.Sound => 32,
-                ".fxc" when hint.Type == Kind.Shader => 3,
-                ".xnb" when hint.Type is Kind.Texture or Kind.Shader or Kind.Font or Kind.DynamicFont => 8,
-                _ => 0
-            };
-            int cost = entry.Length * factor + 12;
-            if (factor == 0 || cost > budget - plannedBytes) continue;
+            if ((uint)index >= files.Length || AssetIndex.AtOffset(files[index], (int)id) is not { } entry) continue;
+            int cost = Cost(entry, hint.Type);
+            if (cost > budget - plannedBytes) continue;
             plannedBytes += cost;
             if (!upcoming.TryGetValue(index, out var entries)) upcoming.Add(index, entries = new());
             entries.Add(new Candidate(id, entry, hint.Type == Kind.Legacy ? Kind.Texture : hint.Type));
-            if (factor == 1 && entry.IsCompressed) warm.Add((id, entry));
+            if (entry.IsCompressed && entry.Name.EndsWith(".rawimg", StringComparison.Ordinal)) warm.Add((id, entry));
         }
         return warm;
+    }
+
+    // Use the same decoded-size estimate for ranking and admission.
+    private static int Cost(TmodFile.FileEntry entry, Kind type)
+    {
+        if (entry.Length is <= 0 or > StartupCache.MaxAssetSize) return int.MaxValue;
+        int factor = Path.GetExtension(entry.Name.AsSpan()) switch {
+            ".rawimg" when type is Kind.Texture or Kind.Legacy && entry.Length >= 12 => 1,
+            ".png" when type == Kind.Texture => 8,
+            ".wav" when type == Kind.Sound => 2,
+            ".ogg" or ".mp3" when type == Kind.Sound => 32,
+            ".fxc" when type == Kind.Shader => 3,
+            ".xnb" when type is Kind.Texture or Kind.Shader or Kind.Font or Kind.DynamicFont => 8,
+            _ => 0
+        };
+        return factor == 0 ? int.MaxValue : entry.Length * factor + 12;
+    }
+
+    // Only the order survives. Reward consecutive demand (Laplace estimates
+    // 3/4 vs 2/4) and discount bytes sublinearly, capped so long blocking
+    // reads can still outrank tiny assets. A successful prefetch hides its
+    // own wait: retain a decaying rank credit, not a second byte discount.
+    private static double Priority(long wait, int cost, int priorRank, bool prefetched)
+    {
+        double likelihood = priorRank >= 0 ? 0.75 : 0.5;
+        double score = (wait + 1.0) * likelihood / Math.Sqrt(1 + Math.Min(cost, 16 << 20) / 262144.0);
+        return prefetched && priorRank >= 0 ? Math.Max(score, Stopwatch.Frequency * 0.001 / (1 + priorRank / 32.0)) : score;
     }
 
     private void Warm(StartupCache cache, TmodFile[] files, List<(long Id, TmodFile.FileEntry Entry)> warm)
@@ -171,13 +194,13 @@ public sealed class AssetPrediction
     }
 
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_readers")]
-    private static extern ref AssetReaderCollection Readers(AssetRepository repository);
+    internal static extern ref AssetReaderCollection Readers(AssetRepository repository);
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get__sources")]
     private static extern IContentSource[] Sources(AssetRepository repository);
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "file")]
     private static extern ref TmodFile Archive(TModContentSource source);
 
-    private static bool Supports(AssetReaderCollection readers, string extension, Kind kind)
+    internal static bool Supports(AssetReaderCollection readers, string extension, Kind kind)
     {
         if (extension == null || !readers.TryGetReader(extension, out var reader)) return false;
         var type = reader.GetType();
@@ -226,6 +249,23 @@ public sealed class AssetPrediction
         }
     }
 
+    // All Load callbacks have installed their readers. Advance only an
+    // unambiguous stock path; every other request stays at the old barrier.
+    internal string EffectPath(Mod mod, TmodFile.FileEntry entry, bool early)
+    {
+        if (!early) return earlyEffects.Contains(entry) ? null : entry.Name[..^4];
+        var assets = mod.Assets;
+        if (!owners.TryGetValue(assets, out var owner) || Sources(assets) is not [var only] ||
+            !ReferenceEquals(owner.Source, only) || !ReferenceEquals(owner.Source, mod.RootContentSource) ||
+            !ReferenceEquals(Readers(assets), owner.Readers)) return null;
+        string name = AssetPathHelper.CleanPath(entry.Name[..^4]);
+        string extension = only.GetExtension(name);
+        if (!entry.Name.AsSpan(^4).SequenceEqual(extension) || only.Rejections.IsRejected(name) ||
+            !Supports(owner.Readers, extension, Kind.Shader)) return null;
+        earlyEffects.Add(entry);
+        return queued.Contains(((long)owner.Index << 32) | (uint)entry.Offset) ? null : name;
+    }
+
     // A completed prediction is retained only if the mod really requests it.
     public static void Blocked(AssetRepository repository, IAsset asset) =>
         Observe(repository, asset, Stopwatch.GetTimestamp() - waitStart);
@@ -257,7 +297,7 @@ public sealed class AssetPrediction
         long id = ((long)owner.Index << 32) | (uint)entry.Offset;
         lock (prediction.observed) {
             prediction.observed.TryGetValue(id, out var prior);
-            prediction.observed[id] = (prior.Wait + elapsed, kind.Value);
+            prediction.observed[id] = (prior.Wait + elapsed, kind.Value, entry);
         }
     }
 
@@ -265,15 +305,20 @@ public sealed class AssetPrediction
     {
         long[] order;
         int missed = 0, hits = 0;
-        long missedTicks = 0;
+        long missedTicks = 0, effectTicks = 0;
         lock (observed) {
-            // Rank the whole pack before truncation, including late requests.
-            order = observed.OrderByDescending(e => e.Value.Wait)
-                .ThenBy(e => previous.TryGetValue(e.Key, out var prior) ? prior.Rank : int.MaxValue)
+            // Rank globally before truncation. Dedicated Luminance work must
+            // not also consume the next run's speculative memory budget.
+            order = observed.Where(e => !earlyEffects.Contains(e.Value.Entry))
+                .OrderByDescending(e => Priority(e.Value.Wait, Cost(e.Value.Entry, e.Value.Type),
+                    previous.TryGetValue(e.Key, out var prior) && prior.Type == e.Value.Type ? prior.Rank : -1, queued.Contains(e.Key)))
                 .Take(MaxCount).Select(e => e.Key).ToArray();
             foreach (var (id, item) in observed) {
                 if (queued.Contains(id)) hits++;
-                else if (item.Wait > 0) { missed++; missedTicks += item.Wait; }
+                else if (item.Wait > 0) {
+                    if (earlyEffects.Contains(item.Entry)) effectTicks += item.Wait;
+                    else { missed++; missedTicks += item.Wait; }
+                }
             }
             if (!order.SequenceEqual(previous.Keys) || order.Any(id => previous[id].Type != observed[id].Type)) {
                 var data = MemoryMarshal.AsBytes(order.AsSpan());
@@ -285,6 +330,7 @@ public sealed class AssetPrediction
             }
         }
         double ms = 1000.0 / Stopwatch.Frequency;
+        if (earlyEffects.Count != 0) FastLoad.Mark($"Early Luminance effects: {earlyEffects.Count} planned, {effectTicks * ms:F1} ms residual wait");
         FastLoad.Mark($"Asset prediction: {queued.Count} queued, {hits} repeated requests, {order.Length} learned, {missed} misses ({missedTicks * ms:F1} ms), {plannedBytes >> 20}/{cache.AssetBudget >> 20} MiB planned");
         FastLoad.Mark($"Asset timings (summed): {cache.InflateTicks * ms:F1} ms texture read/decompression, {uploads} graphics continuations, {queueTicks * ms:F1} ms queued, {uploadTicks * ms:F1} ms main-thread upload");
     }

@@ -12,24 +12,49 @@ using Terraria.ModLoader;
 // MonoMod still owns every subscription, the live chain and its undo handles.
 public sealed class HookPreparation : IDisposable
 {
-    internal const int Limit = 384;
+    // Warm the small sync proxies as well as the large bodies. A mutable IL
+    // clone costs much more, so increasing proxy coverage must not raise its cap.
+    internal const int Limit = 896;
+    private const int CopyLimit = 384;
     private static readonly Module Engine = typeof(Mod).Module;
     private static readonly bool Audit = Array.IndexOf(Environment.GetCommandLineArgs(), "-auditload") >= 0;
     private sealed record Prepared(MethodInfo Method, long Ticks);
     private sealed class Usage
     {
-        internal long Installs, Rebuilds, Prepared;
+        internal long Installs, Rebuilds, Prepared, FirstInstall;
         internal int Copies;
         // Installs include rebuilds. Don't charge them twice, or demote a hot
         // target just because its original was already prepared this time.
         internal long Cost => Math.Max(Installs, Rebuilds) + Prepared;
+        internal long LatestStart => FirstInstall == 0 ? long.MaxValue : FirstInstall - Cost;
     }
     private static readonly ConditionalWeakTable<DynamicMethodDefinition, Prepared> Generated = new();
     private readonly ConcurrentDictionary<MethodBase, DynamicMethodDefinition> ready = new();
     private readonly ConcurrentDictionary<int, Usage> costs = new();
+    // Only hints from the same fixed pack. Intersect them with tML's live
+    // approved method stream instead of resolving arbitrary cached tokens.
+    private const int ModLimit = 192, RecordSize = 20;
+    private readonly Dictionary<Guid, HashSet<int>> requested = new();
+    private readonly ConcurrentDictionary<MethodInfo, long> observed = new();
+    private int modHits;
+    private volatile bool recording;
     private readonly ConcurrentDictionary<(DynamicMethodDefinition Source, int Copy), DynamicMethodDefinition> edits = new();
     private int installed, rebuilds, updates;
     private long installTicks, rebuildTicks, updateTicks;
+    private (int Count, int Bindings, long Ticks) registration;
+    internal void BeginRegistration()
+    {
+        registration = (Installed, NativeLink.Bindings, Interlocked.Read(ref installTicks));
+        recording = FixedPack.Active();
+    }
+    public static void RegistrationComplete()
+    {
+        if (StartupCache.Current?.Hooks is not { } plan) return;
+        plan.recording = false;
+        var (count, bindings, ticks) = plan.registration;
+        double ms = (Interlocked.Read(ref plan.installTicks) - ticks) * 1000.0 / Stopwatch.Frequency;
+        FastLoad.Mark($"Registration hooks: {plan.Installed - count} installs, {NativeLink.Bindings - bindings} linked, {ms:F1} ms inclusive");
+    }
     public int Installed => installed;
     public int Rebuilds => rebuilds;
     public int ChainUpdates => updates;
@@ -54,8 +79,10 @@ public sealed class HookPreparation : IDisposable
 
     internal HookPreparation(StartupCache cache)
     {
+        if (FixedPack.Active() && cache.ReadEntryPlan("mod-hooks", ModLimit * RecordSize) is { } hints)
+            ReadTargets(hints);
         byte[] saved = cache.Read("hooks", Limit * sizeof(int));
-        byte[] prior = cache.Read("il-edits", Limit * sizeof(int));
+        byte[] prior = cache.Read("il-edits", CopyLimit * sizeof(int));
         var predicted = new Dictionary<int, int>();
         if (prior != null && prior.Length % sizeof(int) == 0) {
             for (int i = 0; i < prior.Length; i += sizeof(int)) {
@@ -70,14 +97,14 @@ public sealed class HookPreparation : IDisposable
                 for (int i = 0; i < seed.Length; i += 5) {
                     int token = BitConverter.ToInt32(seed, i);
                     BitConverter.TryWriteBytes(saved.AsSpan(i / 5 * sizeof(int)), token);
-                    if (seed[i + 4] != 0) predicted.TryAdd(token, 1);
+                    if (seed[i + 4] != 0 && predicted.Count < CopyLimit) predicted.TryAdd(token, 1);
                 }
                 FastLoad.Mark($"Using {seed.Length / 5} Forge hook hints");
             }
         }
         workers = saved == null || saved.Length % sizeof(int) != 0 ? Task.CompletedTask :
-            // The plan is sorted by cost. Distribute its expensive head across
-            // workers instead of partitioning the array into contiguous ranges.
+            // Distribute the most urgent inputs across workers rather than
+            // partitioning the ranked array into contiguous ranges.
             Task.Run(() => Parallel.ForEach(System.Collections.Concurrent.Partitioner.Create(
                 System.Linq.Enumerable.Range(0, saved.Length / sizeof(int)), EnumerablePartitionerOptions.NoBuffering),
                 new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 4, 1, 3) }, i => {
@@ -87,6 +114,9 @@ public sealed class HookPreparation : IDisposable
                     try {
                         var target = Engine.ResolveMethod(token);
                         if (!Eligible(target)) return;
+                        // MonoMod creates the sync proxy on the first state lookup.
+                        // The pinned engine never unloads; no hook is applied here.
+                        if (FixedPack.Active()) MonoMod.RuntimeDetour.DetourManager.GetDetourInfo(target);
                         int copies = predicted.GetValueOrDefault(token);
                         var compiled = Original(target);
                         if (compiled != null) {
@@ -117,6 +147,44 @@ public sealed class HookPreparation : IDisposable
                 }));
     }
 
+    internal void ReadTargets(ReadOnlySpan<byte> hints)
+    {
+        if (hints.Length % RecordSize != 0 || hints.Length > ModLimit * RecordSize) return;
+        while (!hints.IsEmpty) {
+            var id = new Guid(hints[..16]);
+            if (!requested.TryGetValue(id, out var tokens)) requested[id] = tokens = new();
+            tokens.Add(BitConverter.ToInt32(hints[16..]));
+            hints = hints[RecordSize..];
+        }
+    }
+
+    private readonly ConcurrentDictionary<Module, HashSet<int>> byModule = new();
+    internal bool HasRequests => requested.Count != 0;
+    internal HashSet<int> Targets(Module module) => byModule.GetOrAdd(module, static (m, index) =>
+        m.Assembly.IsDynamic ? null : index.GetValueOrDefault(m.ModuleVersionId), requested);
+
+    private static bool Concrete(MethodInfo method) => !method.IsGenericMethod && !method.IsAbstract &&
+        method.DeclaringType is { IsGenericType: false, IsValueType: false } && !method.Module.Assembly.IsDynamic;
+
+    internal void PrepareApproved(MethodInfo method)
+    {
+        if (!Concrete(method) || method.GetMethodBody() == null || stop.IsCancellationRequested) return;
+        try {
+            if (MonoMod.RuntimeDetour.DetourManager.GetDetourInfo(method).IsDetoured) return;
+            var definition = new DynamicMethodDefinition(method);
+            try {
+                var generated = definition.Generate();
+                MonoMod.Core.Platforms.PlatformTriple.Current.Compile(generated);
+                Generated.Add(definition, new Prepared(generated, 0));
+                if (!ready.TryAdd(method, definition)) definition.Dispose();
+            }
+            catch { definition.Dispose(); throw; }
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidProgramException or ArgumentException or TypeLoadException or BadImageFormatException) {
+            FastLoad.Mark($"Deferred mod hook input: {ex.GetType().Name}");
+        }
+    }
+
     private static bool Eligible(MethodBase method) => method is MethodInfo && method.Module == Engine &&
         !method.IsGenericMethod && method.DeclaringType is { IsGenericType: false } && !method.IsAbstract;
 
@@ -143,9 +211,16 @@ public sealed class HookPreparation : IDisposable
         }
         if (Eligible(target)) {
             var cost = plan.For(target);
-            if (install) Interlocked.Add(ref cost.Installs, elapsed);
+            if (install) {
+                Interlocked.CompareExchange(ref cost.FirstInstall, start, 0);
+                Interlocked.Add(ref cost.Installs, elapsed);
+            }
             else Interlocked.Add(ref cost.Rebuilds, elapsed);
         }
+        else if (plan.recording && install && target is MethodInfo m && Concrete(m) &&
+            System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(m.Module.Assembly) is { IsCollectible: false } owner &&
+            owner != System.Runtime.Loader.AssemblyLoadContext.Default)
+            plan.observed.TryAdd(m, elapsed);
         if (Audit) {
             LoadProfile.Hook(start, elapsed);
             var method = callback is Delegate edit ? edit.Method : callback as MethodInfo;
@@ -182,8 +257,14 @@ public sealed class HookPreparation : IDisposable
 
     public static DynamicMethodDefinition Clone(MethodBase target)
     {
+        if (TempestPlan.TryClone(target, out var tempest)) return tempest;
         var plan = StartupCache.Current?.Hooks;
-        if (plan == null || !Eligible(target)) return new DynamicMethodDefinition(target);
+        if (plan == null) return new DynamicMethodDefinition(target);
+        if (!Eligible(target)) {
+            if (!plan.ready.TryRemove(target, out var modBody)) return new DynamicMethodDefinition(target);
+            Interlocked.Increment(ref plan.modHits);
+            return modBody;
+        }
         // Do not block a detour lock on another thread in the runtime/JIT.
         if (plan.ready.TryRemove(target, out var prepared)) Interlocked.Increment(ref plan.used);
         else prepared = new DynamicMethodDefinition(target);
@@ -193,10 +274,11 @@ public sealed class HookPreparation : IDisposable
 
     public static MethodInfo Generate(DynamicMethodDefinition definition)
     {
+        if (TempestPlan.TryGenerate(definition, out var tempest)) return tempest;
         if (!Generated.TryGetValue(definition, out var result)) return definition.Generate();
         Generated.Remove(definition);
         var plan = StartupCache.Current?.Hooks;
-        if (plan != null) Interlocked.Add(ref plan.For(definition.OriginalMethod).Prepared, result.Ticks);
+        if (plan != null && result.Ticks != 0) Interlocked.Add(ref plan.For(definition.OriginalMethod).Prepared, result.Ticks);
         return result.Method;
     }
 
@@ -218,17 +300,37 @@ public sealed class HookPreparation : IDisposable
         entries.Sort((a, b) => b.Value.Cost.CompareTo(a.Value.Cost));
         int count = Math.Min(Limit, entries.Count);
         Span<byte> data = stackalloc byte[Limit * sizeof(int)];
-        for (int i = 0; i < count; i++) BitConverter.TryWriteBytes(data[(i * sizeof(int))..], entries[i].Key);
-        cache.Save("hooks", data[..(count * sizeof(int))]);
         // Preserve the token stream format and the existing total copy budget.
         // A repeated token requests another independent, never-mutated body.
         int n = 0;
-        for (int i = 0; i < count && n < Limit; i++) {
+        for (int i = 0; i < count && n < CopyLimit; i++) {
             var entry = entries[i];
-            for (int j = 0; j < entry.Value.Copies && n < Limit; j++)
+            for (int j = 0; j < entry.Value.Copies && n < CopyLimit; j++)
                 BitConverter.TryWriteBytes(data[(n++ * sizeof(int))..], entry.Key);
         }
         cache.Save("il-edits", data[..(n * sizeof(int))]);
+        // Still admit the highest-cost targets and copies. Within that budget
+        // start expensive near-term inputs first, regardless of install owner.
+        if (cache.Registration != null) entries.Sort(0, count, Comparer<KeyValuePair<int, Usage>>.Create(static (a, b) => {
+            int due = a.Value.LatestStart.CompareTo(b.Value.LatestStart);
+            return due != 0 ? due : b.Value.Cost.CompareTo(a.Value.Cost);
+        }));
+        for (int i = 0; i < count; i++) BitConverter.TryWriteBytes(data[(i * sizeof(int))..], entries[i].Key);
+        cache.Save("hooks", data[..(count * sizeof(int))]);
+        if (!observed.IsEmpty) {
+            var mods = new List<KeyValuePair<MethodInfo, long>>(observed);
+            mods.Sort((a, b) => b.Value.CompareTo(a.Value));
+            int admitted = Math.Min(ModLimit, mods.Count);
+            Span<byte> hints = stackalloc byte[ModLimit * RecordSize];
+            for (int i = 0; i < admitted; i++) {
+                var method = mods[i].Key;
+                var record = hints.Slice(i * RecordSize, RecordSize);
+                method.Module.ModuleVersionId.TryWriteBytes(record);
+                BitConverter.TryWriteBytes(record[16..], method.MetadataToken);
+            }
+            cache.Save("mod-hooks", hints[..(admitted * RecordSize)]);
+            FastLoad.Mark($"Mod hook inputs: {modHits} reused; {admitted} recorded");
+        }
         double ms = 1000.0 / Stopwatch.Frequency;
         FastLoad.Mark($"MonoMod: {installed} installs {installTicks * ms:F1} ms inclusive; {rebuilds} IL rebuilds {rebuildTicks * ms:F1} ms; {updates} chain updates {updateTicks * ms:F1} ms");
         FastLoad.Mark($"Editable hook bodies: {editHits} reused, {n} scheduled");

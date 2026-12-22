@@ -2,6 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Xna.Framework.Graphics;
+using Terraria.ModLoader;
+using Terraria.ModLoader.Core;
 using ReLogic.Content;
 using Terraria;
 using Terraria.GameContent;
@@ -18,6 +22,69 @@ public static class WorldEntry
     private static int cursor, remaining;
     private static readonly HashSet<int> known = new();
     private static int learned;
+    private static List<string> recolors;
+    private static AssetRepository repository;
+    private static Asset<Texture2D>[] pending;
+    private static long started;
+    private static int checkedAssets;
+    private static volatile bool observeMenu;
+    internal static void WatchMenu() => observeMenu = !Main.dedServ && FixedPack.Active();
+
+    // Only optional prefetches. A mod asking for a recolor earlier still uses
+    // ReLogic's live request path. Never defer the mod's own setup or transfers.
+    internal static void StageRecolors(Mod mod, IReadOnlyList<TmodFile.FileEntry> entries)
+    {
+        const string folder = "Assets/Textures/EModeResprites/";
+        int budget = 64 << 20;
+        var names = new List<string>();
+        foreach (var entry in entries) {
+            if (entry.Length > budget || !entry.Name.StartsWith(folder, StringComparison.Ordinal)) continue;
+            var path = entry.Name[..^7];
+            if (path.AsSpan(folder.Length).StartsWith("Gore_") || !Presentation.IsRootAsset(mod, path)) continue;
+            names.Add(path);
+            budget -= entry.Length;
+        }
+        repository = mod.Assets;
+        recolors = names;
+    }
+
+    public static void BeginGraphics()
+    {
+        if (recolors == null) return;
+        started = Stopwatch.GetTimestamp();
+        var work = new Asset<Texture2D>[recolors.Count];
+        for (int i = 0; i < work.Length; i++)
+            work[i] = repository.Request<Texture2D>(recolors[i], AssetRequestMode.AsyncLoad);
+        recolors = null;
+        repository = null;
+        checkedAssets = 0;
+        Volatile.Write(ref pending, work);
+    }
+
+    private static void Complete(Asset<Texture2D>[] work)
+    {
+        if (Interlocked.CompareExchange(ref pending, null, work) == work)
+            FastLoad.Mark($"World graphics ready: {work.Length} recolors in {Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
+    }
+
+    public static void RequireGraphics()
+    {
+        var work = Volatile.Read(ref pending);
+        if (work == null) return;
+        long start = Stopwatch.GetTimestamp();
+        foreach (var asset in work)
+            if (!asset.IsLoaded) asset.Wait();
+        Complete(work);
+        FastLoad.Mark($"World graphics entry wait: {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F1} ms");
+    }
+
+    internal static void ResetGraphics()
+    {
+        observeMenu = false;
+        Volatile.Write(ref pending, null);
+        recolors = null;
+        repository = null;
+    }
 
     internal static void Prepare(StartupCache cache, byte[] key)
     {
@@ -61,6 +128,15 @@ public static class WorldEntry
 
     internal static void Draw()
     {
+        if (observeMenu && Main.gameMenu && Main.menuMode == 0) {
+            observeMenu = false;
+            FastLoad.Mark("First main menu draw after mod loading");
+        }
+        var work = Volatile.Read(ref pending);
+        if (work != null) {
+            while (checkedAssets < work.Length && work[checkedAssets].IsLoaded) checkedAssets++;
+            if (checkedAssets == work.Length) Complete(work);
+        }
         if (remaining != 0 && !Main.gameMenu) {
             if (--remaining == 0 && learned != 0) {
                 var slots = new int[known.Count];

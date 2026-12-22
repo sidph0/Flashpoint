@@ -31,7 +31,7 @@ public static class ServerProfiles
         }
     }
 
-    private static readonly string Folder = SelectedFolder();
+    internal static readonly string Folder = SelectedFolder();
     private static readonly string Manifest = Folder == null ? null : Path.Combine(Folder, "server.json");
     private static Snapshot active = Read();
     private static readonly PropertyInfo ModFile = typeof(Mod).GetProperty("File", BindingFlags.Instance | BindingFlags.NonPublic);

@@ -18,12 +18,14 @@ public static class FixedPack
     private sealed record Image(string Archive, long Length, string Native, string Factories, string Closure);
     private sealed record Pack(string Engine, Dictionary<string, Image> Images, string Compiler);
     private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "FixedPacks");
-    private static readonly bool Enabled = Array.IndexOf(Environment.GetCommandLineArgs(), "-fixed") >= 0 &&
-        Assembly.GetEntryAssembly() == typeof(Mod).Assembly && !Main.dedServ;
+    private static readonly bool Requested = Array.IndexOf(Environment.GetCommandLineArgs(), "-fixed") >= 0 &&
+        Assembly.GetEntryAssembly() == typeof(Mod).Assembly;
+    // Logging hooks run this static constructor before Program.SetSavePath.
+    // Reading Main there would freeze its save paths at vanilla Terraria's.
+    private static bool Enabled => Requested && !Main.dedServ;
     private static Pack active;
     private static string folder;
     private static int loaded;
-    private static readonly Dictionary<string, FileStream> Pins = new();
     // Dedicated marker: an empty embedded library is not the primary mod DLL.
     private static readonly byte[] Native = new byte[0];
     public static bool Collectible() => !Enabled;
@@ -72,6 +74,32 @@ public static class FixedPack
         return Hash(file) == expected;
     }
 
+    // This only decides whether Forge is needed. ReadPack and tML still verify
+    // native images, archive integrity and trust before executing mod code.
+    public static bool IsCurrent(string profile, string mods, string[] enabled)
+    {
+        string dir = DirectoryFor(profile);
+        string manifest = Path.Combine(dir, "pack.json");
+        if (!File.Exists(manifest)) return false;
+        Pack pack;
+        try { pack = JsonSerializer.Deserialize<Pack>(File.ReadAllBytes(manifest)); }
+        catch (JsonException) { return false; }
+        if (pack?.Engine != Engine || pack.Images?.Count != enabled.Length) return false;
+        Span<byte> hash = stackalloc byte[20];
+        foreach (var name in enabled) {
+            if (!pack.Images.TryGetValue(name, out var image) || image == null) return false;
+            string path = ImagePath(dir, name);
+            if (!File.Exists(path) || !File.Exists(path + ".factories")) return false;
+            using var archive = File.OpenRead(Path.Combine(mods, name + ".tmod"));
+            using var reader = new BinaryReader(archive);
+            if (reader.ReadUInt32() != 0x444F4D54) throw new InvalidDataException($"Invalid mod archive: {name}");
+            reader.ReadString(); // tML version, followed by the embedded archive hash
+            archive.ReadExactly(hash);
+            if (image.Archive != Convert.ToHexString(hash)) return false;
+        }
+        return true;
+    }
+
     public static void Prepare(string profile, string compiler, IReadOnlyDictionary<string, TmodFile> files)
     {
         var dir = DirectoryFor(profile);
@@ -117,8 +145,8 @@ public static class FixedPack
                 refs.TryAdd(Path.GetFileName(path), path);
             }
             string response = Path.Combine(input, "references.rsp");
-            var references = files.Keys.Select(name => ImagePath(rebuild.Contains(name) ? input : dir, name));
-            File.WriteAllLines(response, refs.Values.Concat(references).Select(path => "-r:\"" + path + "\""));
+            var references = files.Keys.ToDictionary(name => name, name => ImagePath(rebuild.Contains(name) ? input : dir, name));
+            File.WriteAllLines(response, refs.Values.Concat(references.Values).Select(path => "-r:\"" + path + "\""));
             void Compile(string source) {
                 var start = new ProcessStartInfo(compiler) { UseShellExecute = false };
                 foreach (string arg in new[] { source, "@" + response, "--targetos", "windows", "--targetarch", "x64", "--parallelism", "2", "-O", "-o", source + ".r2r" })
@@ -137,7 +165,7 @@ public static class FixedPack
                 Compile(original);
                 using var file = File.OpenRead(original + ".r2r");
                 string factories = ImagePath(helpers, name);
-                FactoryCompiler.Write(original, factories);
+                FactoryCompiler.WritePack(original, factories, references);
                 Compile(factories);
                 using var built = File.OpenRead(factories + ".r2r");
                 outputs[i] = images[name] with { Native = Hash(file), Factories = Hash(built) };
@@ -161,13 +189,28 @@ public static class FixedPack
         internal readonly Pack Pack;
         internal readonly Dictionary<string, FileStream> Handles = new(StringComparer.OrdinalIgnoreCase);
         internal Prepared(Pack pack) => Pack = pack;
+        internal readonly Dictionary<string, (FileStream Pin, FactoryIndex Index)> Helpers = new();
+        internal void IndexHelpers()
+        {
+            foreach (var (name, image) in Pack.Images) {
+                var file = File.OpenRead(ImagePath(folder, name) + ".factories");
+                try {
+                    if (Hash(file) != image.Factories) throw new InvalidDataException("Changed registration assembly");
+                    Helpers.Add(name, (file, new FactoryIndex(file)));
+                }
+                catch { file.Dispose(); throw; }
+            }
+        }
         public void Dispose()
         {
             foreach (var pin in Handles.Values) pin.Dispose();
             Handles.Clear();
+            foreach (var row in Helpers.Values) row.Pin.Dispose();
+            Helpers.Clear();
         }
     }
     private static Task<Prepared> prepared;
+    private static Prepared pinned;
     public static void PrepareEarly()
     {
         if (Enabled && prepared == null) prepared = Task.Run(ReadPack);
@@ -193,6 +236,9 @@ public static class FixedPack
                 result.Handles.Add(name, pin);
                 if (Hash(pin) != image.Native) throw new InvalidDataException("Fixed image changed. Rebuild the pack.");
             }
+            result.IndexHelpers();
+            if (pack.Images.ContainsKey("CalamityMod")) CalamityPlan.PrepareEngineStates();
+            if (pack.Images.ContainsKey("CalamityMod") || pack.Images.ContainsKey("FargowiltasSouls")) NativeCells.Prepare();
             return result;
         }
         catch { result.Dispose(); throw; }
@@ -211,34 +257,26 @@ public static class FixedPack
     public static void Begin(TmodFile[] files)
     {
         if (!Enabled) return;
-        using var staged = Interlocked.Exchange(ref prepared, null)?.GetAwaiter().GetResult() ?? ReadPack();
+        var staged = Interlocked.Exchange(ref prepared, null)?.GetAwaiter().GetResult() ?? ReadPack();
         var pack = staged.Pack;
         if (pack.Images.Count != files.Length || files.Any(file =>
-            !pack.Images.TryGetValue(file.Name, out var image) || image.Archive != Convert.ToHexString(file.Hash)))
+            !pack.Images.TryGetValue(file.Name, out var image) || image.Archive != Convert.ToHexString(file.Hash))) {
+            staged.Dispose();
             throw new InvalidOperationException("Fixed pack missing or changed. Close Flashpoint and run Forge with -Fixed, or start without -fixed.");
-        foreach (var file in files) Pins.Add(file.Name, staged.Handles[file.Name]);
-        staged.Handles.Clear();
+        }
+        pinned = staged;
         active = pack;
         FastLoad.Mark($"Fixed pack validated: {files.Length} archives");
     }
 
-    internal static FileStream OpenFactories(Assembly mod)
-    {
-        var name = AssemblyLoadContext.GetLoadContext(mod).Name;
-        var file = File.OpenRead(ImagePath(folder, name) + ".factories");
-        try {
-            if (Hash(file) != active.Images[name].Factories) throw new InvalidDataException("Changed registration assembly");
-            return file;
-        }
-        catch { file.Dispose(); throw; }
-    }
+    internal static (FileStream Pin, FactoryIndex Index) Factories(Assembly mod) =>
+        pinned.Helpers[AssemblyLoadContext.GetLoadContext(mod).Name];
 
     public static void ReleasePins()
     {
         var pending = Interlocked.Exchange(ref prepared, null);
         if (pending != null) _ = pending.ContinueWith(job => job.Result.Dispose(), TaskContinuationOptions.OnlyOnRanToCompletion);
-        foreach (var pin in Pins.Values) pin.Dispose();
-        Pins.Clear();
+        Interlocked.Exchange(ref pinned, null)?.Dispose();
     }
 
     // These substitutions apply only to the mod's primary DLL. Embedded libraries
@@ -251,7 +289,7 @@ public static class FixedPack
     public static Assembly Load(AssemblyLoadContext context, Stream code, Stream symbols, byte[] bytes)
     {
         if (active == null || !ReferenceEquals(bytes, Native)) return context.LoadFromStream(code, symbols);
-        var assembly = context.LoadFromAssemblyPath(Pins[context.Name].Name);
+        var assembly = context.LoadFromAssemblyPath(pinned.Handles[context.Name].Name);
         Interlocked.Increment(ref loaded);
         return assembly;
     }

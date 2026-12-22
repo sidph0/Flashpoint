@@ -12,10 +12,12 @@ using MonoMod.Utils;
 using Terraria.ModLoader.Core;
 
 // The engine image contains the variants, not the writable Forge cache.
-// Only a single verified manipulator may select one; mixed chains run normally.
+// Mixed chains and edits using live balance settings run all callbacks and
+// qualify for native code only by matching the resulting IL, not by mod ID.
 internal static class CalamityPlan
 {
     internal static readonly Guid Version = new("7614607c-68d0-4303-b15c-f81f41595072");
+    internal static bool Bound { get; private set; }
     private const string Owner = "CalamityMod.ILEditing.ILChanges";
     private readonly record struct Edit(string Name, string Type, string Method, int Before = 0, int After = 0, bool Float = false);
     private static readonly Edit[] Edits = {
@@ -35,6 +37,8 @@ internal static class CalamityPlan
     };
     private sealed record Link(MethodBase Target, MethodInfo Edit, MethodInfo Body, MethodInfo[] Predicates);
     private static readonly ConcurrentDictionary<MethodBase, Link> Links = new();
+    private static readonly ConcurrentDictionary<MethodBase, MethodInfo> States = new();
+    private static readonly ConditionalWeakTable<MethodDefinition, MethodInfo> Live = new();
     private static readonly ConditionalWeakTable<MethodDefinition, Link> Candidates = new(), Prepared = new();
     private const BindingFlags Any = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
     private static readonly bool Audit = Environment.GetCommandLineArgs().Contains("-auditload");
@@ -67,9 +71,22 @@ internal static class CalamityPlan
         Console.WriteLine($"Forge: {Edits.Length} precompiled Calamity hook candidates");
     }
 
+    internal static void PrepareEngineStates()
+    {
+        foreach (var name in new[] { "UpdateBuffs", "UpdateLifeRegen", "UpdateManaRegen", "Update_NPCCollision", "DrawInfoAccs", "UpdateTime_StartNight" }) {
+            var type = name is "DrawInfoAccs" or "UpdateTime_StartNight" ? typeof(Terraria.Main) : typeof(Terraria.Player);
+            var variant = type.GetNestedType("<Flashpoint>", BindingFlags.NonPublic)?
+                .GetMethod("Calamity_" + name, BindingFlags.Static | BindingFlags.NonPublic);
+            if (variant == null) continue;
+            MixedCompiler.Prepare(variant);
+            States[type.GetMethod(name, Any | BindingFlags.Static)] = variant;
+        }
+    }
+
     internal static void Bind(Assembly assembly, TmodFile file, byte[] key)
     {
         if (!FixedPack.Active() || assembly.ManifestModule.ModuleVersionId != Version) return;
+        Bound = true;
         byte[] data = StartupCache.Current.Read(Forge.Slot(file) + ".linked", 65536, key);
         if (data == null) return;
         var owner = assembly.GetType(Owner, true);
@@ -103,6 +120,7 @@ internal static class CalamityPlan
     internal static void Capture(MethodBase target, DynamicMethodDefinition original)
     {
         if (Links.TryGetValue(target, out var link)) Candidates.Add(original.Definition, link);
+        else if (Bound && States.TryGetValue(target, out var variant)) Live.Add(original.Definition, variant);
     }
 
     // Only use a linked body if its original manipulator is the entire chain.
@@ -110,7 +128,10 @@ internal static class CalamityPlan
     internal static DynamicMethodDefinition Editable(DynamicMethodDefinition source, object state)
     {
         var copy = HookPreparation.Editable(source);
-        if (!Candidates.TryGetValue(source.Definition, out var link)) return copy;
+        if (!Candidates.TryGetValue(source.Definition, out var link)) {
+            if (Live.TryGetValue(source.Definition, out var variant)) Live.Add(copy.Definition, variant);
+            return copy;
+        }
         var type = state.GetType();
         var graph = type.GetField("ilhookGraph", Any).GetValue(state);
         var head = graph.GetType().GetField("ListHead", Any).GetValue(graph);
@@ -119,8 +140,11 @@ internal static class CalamityPlan
         return copy;
     }
 
-    internal static MethodInfo Generate(DynamicMethodDefinition body) =>
-        Prepared.TryGetValue(body.Definition, out var link) ? link.Body : body.Generate();
+    internal static MethodInfo Applied(DynamicMethodDefinition body) =>
+        Prepared.TryGetValue(body.Definition, out var link) ? link.Body : null;
+
+    internal static MethodInfo State(DynamicMethodDefinition body) =>
+        Live.TryGetValue(body.Definition, out var variant) && !PackPrograms.Hooked(variant) ? variant : null;
 
     internal static bool TryApply(ILContext context, ILContext.Manipulator apply)
     {

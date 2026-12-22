@@ -20,6 +20,28 @@ internal static class DiscoveryIndex
     private static readonly ConditionalWeakTable<Type[], Type[]> Candidates = new();
     private static readonly MethodInfo Query = typeof(AssemblyManager).GetMethod(nameof(AssemblyManager.GetLoadableTypes), new[] { typeof(Assembly) });
     private static MethodInfo inspect;
+    private static readonly MethodInfo ModName = typeof(Mod).GetProperty(nameof(Mod.Name)).GetMethod;
+
+    internal static bool Unavailable(Exception ex) => ex is TypeLoadException or ReflectionTypeLoadException or
+        System.IO.FileNotFoundException or System.IO.FileLoadException or MissingMemberException or NotSupportedException;
+
+    // The assembly scan passes requireBoth:true: the same method must contain
+    // tokens resolving to both VertexPositionColorTexture and Int16. Reject
+    // impossible pairs without resolving any (potentially optional) dependency.
+    private static bool Pair(ReadOnlySpan<byte> il)
+    {
+        int first = 0;
+        while (il.Length > 5) {
+            int offset = il[..^5].IndexOf((byte)0x8d);
+            if (offset < 0) break;
+            il = il[(offset + 1)..];
+            int token = BinaryPrimitives.ReadInt32LittleEndian(il);
+            if ((token & 0xffffff) == 0 || token >> 24 is not (1 or 2 or 0x1b)) continue;
+            if (first != 0 && first != token) return true;
+            first = token;
+        }
+        return false;
+    }
 
     private static bool Possible(Type type)
     {
@@ -28,11 +50,11 @@ internal static class DiscoveryIndex
             foreach (var method in type.GetMethods(Declared)) {
                 if (method.IsAbstract || method.ContainsGenericParameters || method.ReturnType != typeof(void)) continue;
                 var bytes = method.GetMethodBody()?.GetILAsByteArray();
-                if (bytes is { Length: >= 6 } && bytes.AsSpan(0, bytes.Length - 4).Contains((byte)0x8d)) return true;
+                if (Pair(bytes)) return true;
             }
             return false;
         }
-        catch (Exception ex) when (ex is TypeLoadException or System.IO.FileNotFoundException or System.IO.FileLoadException or NotSupportedException) {
+        catch (Exception ex) when (Unavailable(ex)) {
             // Optional references may become available after Forge runs.
             return true;
         }
@@ -69,6 +91,8 @@ internal static class DiscoveryIndex
     internal static ILHook Install()
     {
         if (!FixedPack.Active() || !ModLoader.TryGetMod(Name, out var tempest) || tempest.Code.ManifestModule.ModuleVersionId != Version) return null;
+        TempestRegistration.Start(tempest.Code);
+        if (!PackPrograms.Hooked(Query)) TempestPlan.Start(tempest.Code);
         var owner = tempest.Code.GetType(Name + ".SmartRamGovernorSystem", true);
         var scan = owner.GetMethod("ScanAndPatchModLohAllocations", Declared);
         inspect = owner.GetMethod("TryInspectAndPatchMethod", Declared);
@@ -88,7 +112,8 @@ internal static class DiscoveryIndex
     private static Type[] Select(Type[] live, Mod mod)
     {
         if (live == null || !Candidates.TryGetValue(live, out var result) || PackPrograms.Hooked(Query) ||
-            PackPrograms.Hooked(inspect) || mod.GetType().GetProperty(nameof(Mod.Name)).DeclaringType != typeof(Mod)) return live;
+            PackPrograms.Hooked(inspect) || PackPrograms.Hooked(ModName) ||
+            mod.GetType().GetProperty(nameof(Mod.Name)).DeclaringType != typeof(Mod)) return live;
         if (LoadProfile.Audit) {
             int index = 0;
             foreach (var type in live) {

@@ -115,7 +115,7 @@ public sealed class PackIndex
             else System.Threading.Interlocked.Increment(ref Restored);
             Plans.Add(assembly, plan);
         }
-        plan.batch = Registrar.Index(plan.content, plan.registration);
+        if (plan.content.Length != 0) plan.batch = Registrar.Index(plan.content, plan.registration);
         plan.registration = null;
     }
 

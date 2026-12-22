@@ -6,25 +6,27 @@ Flashpoint saves **compilation plans, not native code**, under `Client/JitPlans`
 
 1. Install Terraria and the matching tModLoader release through Steam. Install PowerShell 7.3 or newer and an x64 .NET SDK (7.0.100 or newer).
 2. From the repository folder, run `pwsh -NoProfile -File .\Build.ps1`. For a different Steam library, add `-SteamPath 'D:\SteamLibrary\steamapps\common\tModLoader'`. The build checks the release and compares method selection with the original loader.
-3. Keep Steam open and run `Flashpoint.bat`. The executable files are separate, but the client uses your normal mods, settings, characters and worlds. Back up saves first. Do not run both clients at once. Launch tModLoader normally through Steam to switch back.
+3. Keep Steam open and run `Flashpoint.bat`. With no arguments, the launcher selects `-profile Fargo -fixed`. Use `Flashpoint.bat -profile Fargo` for normal profile mode. The client uses your local mods, characters and worlds. Back up saves first. Do not run both clients at once. Remove any Steam launch override to return to the original tModLoader.
+
+After updating the local pack, close tModLoader and start Flashpoint as usual. For fixed profiles the launcher checks the installed archive hashes and the prepared client version. A newer Fargo `TmlSync/revision.txt` also selects the updater's local `Mods/enabled.json`. Forge rebuilds changed images and affected dependencies before starting the game. If preparation fails, the launcher stops. It does not run the server updater or connect to a server. Only use trusted local mod archives.
 
 ## Faster repeat launches
 
 Flashpoint overlaps local archive indexing with graphics startup. It saves per-mod metadata and up to 256 MiB of decompressed startup textures in `Client/StartupCache`. Texture data follows the ordered pack. Metadata follows each mod and its dependencies. Close Flashpoint and delete `Client/StartupCache` to rebuild it. The cache stays local and does not replace server checks.
 
-For **warm standby**, run `Flashpoint.bat -profile MyServer -standby`. Save and exit the world normally, then minimize the game at the main menu. Repeat the same command or restore the window from the taskbar to resume. The launcher only reuses a minimized menu with the same profile, mode and startup arguments. A direct join is never redirected. Standby retains the client in memory; it does not keep a connection open or accelerate the first launch. Quit the game before updating the pack or switching profiles.
+For **warm standby**, run `Flashpoint.bat -profile MyServer -standby`. Save and exit the world normally, then minimize the game at the main menu. Repeat the same command to resume. The launcher checks the profile, mode, arguments, local archive names, sizes and timestamps, and profile settings. If the minimized client cannot confirm a match, the launcher starts a new process. A direct join is never redirected. Restoring the window manually does not check for updates. Standby retains the client in memory and does not keep a connection open. Quit before updating the pack or switching profiles.
 
 ## Offline pack preparation
 
 After saving a server profile, close the game and run `pwsh -NoProfile -File .\Forge.ps1 -Profile MyServer`. Forge reads the enabled list and requires trusted local `.tmod` files named after the mods. Use `-Mods 'D:\MyMods'` for an alternate folder. This tool loads assemblies from the pack. Use it only with mods you trust. It does not download updates or change the original archives.
 
-Forge prepares assembly manifests, ordered registration and JIT candidates, asset indexes, supported hook edits and binary language tables. Run it again after updating the pack. Changes invalidate the affected mod and its dependency consumers. In fixed mode, missing or damaged index files fall back to normal discovery. Live mod filters, server checks and dynamic callbacks still run. Detailed callback timings and method selection comparisons run only with `-auditload`.
+Forge prepares assembly manifests, ordered registration and JIT candidates, asset indexes, supported hook edits and binary language tables. Changes invalidate the affected mod and its dependency consumers. In fixed mode, missing or damaged index files fall back to normal discovery. Live mod filters, server checks and dynamic callbacks still run. Detailed callback timings and method selection comparisons run only with `-auditload`.
 
 ## Optional fixed pack
 
 Close the game and run `pwsh -NoProfile -File .\Forge.ps1 -Profile MyServer -Fixed`. The first build downloads the pinned Windows x64 Crossgen2 tool from NuGet into the private client folder. Alternatively supply `-Crossgen2 'D:\Tools\crossgen2.exe'`. Only prepare mods you trust.
 
-Launch with `Flashpoint.bat -profile MyServer -fixed`. This loads the prepared mod images in non-collectible contexts. The original mods remain installed and the server still validates them. Restart instead of reloading; use normal mode without `-fixed` to sync a changed server. After updating mods or rebuilding Flashpoint, run Forge with `-Fixed` again. The images under `Client/FixedPacks` are local executable files. Do not share them or use someone else's cache.
+Launch with `Flashpoint.bat -profile MyServer -fixed`. This loads the prepared mod images in non-collectible contexts. The original mods remain installed and the server still validates them. Restart instead of reloading; use normal mode without `-fixed` to sync a changed server. The images under `Client/FixedPacks` are local executable files. Do not share them or use someone else's cache.
 
 When every enabled local archive matches a fixed manifest, Flashpoint uses that list for startup and leaves Workshop subscription notices for the next standard launch. Changes to the list, missing files and modpack overrides keep normal discovery. Trust, dependency, archive and multiplayer checks still run. Forge reuses verified native images only when the compiler, engine and mod dependency closure match.
 
@@ -38,7 +40,13 @@ Normal launches also use Forge registration order when the live type list matche
 
 Flashpoint automatically generates factories for assemblies with at least 32 eligible public constructors. Fixed mode uses the verified local factories from Forge. Use `-generatedregistration` to include smaller assemblies. Other content still uses the normal constructor path.
 
-The `Asset prediction` log shows missed requests and their wait time. `Asset timings` separates texture reading and decompression from queued time and main-thread upload work. These are summed CPU timings, not GPU execution times.
+The `Asset prediction` log shows missed requests and their wait time. `Asset timings` separates texture reading and decompression from queued time and main-thread upload work. These are summed CPU timings, not GPU execution times. Texture cache writes continue after mod loading. A cancelled or failed write leaves the previous cache in place. Close the game normally before copying or removing the cache.
+
+Fixed mode ranks requests by previous waits, repeat use and estimated decoded size. Standard Luminance effects can start before array resizing. Optional first-world recolors load during recipe setup. `World graphics ready` reports completion. `World graphics entry wait` reports any remaining wait before a connection or world entry. `First main menu draw` is a separate marker from tModLoader's `Mod Load Completed`. Do not add the duration of work that ran concurrently.
+
+Fixed mode reads generated constructor, initialization and recipe tables during graphics startup. It binds them only after validating the pack and checking live dependencies. The vanilla recipe runner keeps live item defaults and recipe registration in order. It uses the original setup method if that method has a detour. The faster recipe transfer path applies only to private refresh streams, not multiplayer packets.
+
+`Native IL state` means the live edits matched a compiled method, including its branches and operands. Other chains still use runtime compilation. The `Tempest` log separates unchanged probes from prepared edits. `Music` counts reuse of read-only Vorbis tables across identical setup packets. Playback, stream ownership and loop points are still separate for every track.
 
 Forge identifies uninterrupted subscriptions to the same IL event. Flashpoint publishes each eligible group as one transaction, including when other mods already edit the method. Hooks keep their individual removal handles. In fixed mode the mixed-chain compiler runs after the live edits. Unsupported bodies use MonoMod. See `Hook transactions` in the client log for counts.
 
@@ -46,15 +54,25 @@ Fixed mode remembers up to 256 numeric texture slots requested at world entry. I
 
 ## Registration and entity diagnostics
 
+For a changed fixed pack, run the native build and Forge before comparing load times. Keep `TempestVariants.ps1` beside `Build.ps1`. The first load records which mod methods other mods hook. Later loads prepare originals only when the same module and method are approved by the live JIT filter. `Mod hook inputs` reports the number reused. This cache contains identifiers, not executable code.
+
+Calamity, Tempest, Subworld Library, Fargo and Noxus can use native versions of supported hook combinations. Flashpoint checks the actual edited method before it selects a version. It still reads current world settings and invokes the live callbacks. Changes to the IL, mod version, reader or data can select the original path. In particular, `-auditload` intentionally performs the original Noxus constellation readback for comparison; do not use that timing as a normal launch measurement.
+
+Fixed mode binds eligible `On_` hooks to typed adapters and recognized IL chains to native variants. MonoMod still owns ordering and removal. Each installation binds its own live delegate cells. Configured hooks and occupied slots retain the original dispatch path. `Registration hooks` reports inclusive installation time for registration only. Do not add it to the enclosing `ModContent.LoadModContent` time.
+
+Forge emits constructor blocks that require a matching live sequence. The loader checks each type's eligibility and uses ordinary dispatch for custom autoloaders and late hooks. `Compiled registration dispatches` counts ordered operations and completed blocks. Rebuild with `-Crossgen2 auto`, then run Forge with `-Fixed` to use the new images.
+
+The first load learns preparation deadlines. Repeat launches prioritize immutable language and resource tables, hook bodies and compressed reads by when the pack first needed them. `Registration preparation` shows aggregate worker time and the delay to drain the queue.
+
 Use `-auditload` to write a private `Client/initialization.local.log` with the top 100 instrumented initialization calls by exclusive wall time. The report separates nested calls, blocking asset waits, hook work and measured probe time. Do not add inclusive times or overlapping threads. Audits also run original callbacks for comparison, so use a normal launch for elapsed time. `-frameprofile` logs the first 120 in-world draw intervals without changing frame limits.
 
 In fixed mode, `-auditload` also records registration in `Client/StartupCache/registration` and replays it into a separate registry. It checks live type identity, owners, numeric IDs and entity links; it never replaces the live registry or skips unknown callbacks. It also compares static applicability masks and prepared audio with the original calculations. Normal launches skip this diagnostic registry. Mutable predicates run live. Rebuild fixed packs after upgrading Flashpoint. Keep the generated `.factories`, audio cache and all diagnostic files private.
 
 ## Optional engine precompilation
 
-Use `pwsh -NoProfile -File .\Build.ps1 -Crossgen2 auto` to precompile the patched engine, Flashpoint helper, FNA, ReLogic and MonoMod.Utils. This uses the same pinned Windows x64 Crossgen2 8.0.23 compiler as Forge. The older 8.0.0 compiler can skip large methods that reference FNA types. You can still supply a local executable path instead of `auto`. Run the normal build again to return to managed images.
+Use `pwsh -NoProfile -File .\Build.ps1 -Crossgen2 auto` to precompile the patched engine, Flashpoint helper, FNA, ReLogic, Cecil and MonoMod libraries. This uses the same pinned Windows x64 Crossgen2 8.0.23 compiler as Forge. The older 8.0.0 compiler can skip large methods that reference FNA types. You can still supply a local executable path instead of `auto`. Run the normal build again to return to managed images.
 
-After a client rebuild, run Forge again with `-Fixed` before using a fixed pack. Forge prepares native factory images, supported initialization methods, static recipe declarations and discovery indexes. Fixed launches check the warm data file before reading its mapped sections. The loader still resolves current IDs, runs dynamic callbacks and handles unsupported methods normally.
+After a client rebuild, the fixed launcher runs Forge on the next launch. You can also run Forge manually with `-Fixed`. Forge prepares native factory images, supported initialization methods, static recipe declarations and discovery indexes. Fixed launches check the warm data file before reading its mapped sections. The loader still resolves current IDs, runs dynamic callbacks and handles unsupported methods normally.
 
 `-auditload` writes content types, IDs where exposed and callback stages to `Client/registration.local.log`. Keep this file private. Do not add concurrent JIT time to registration.
 

@@ -18,11 +18,13 @@ using ReLogic.Content.Readers;
 using Terraria.ModLoader.Assets;
 using MonoMod.RuntimeDetour;
 using MonoMod.Cil;
+using TextureAsset = ReLogic.Content.Asset<Microsoft.Xna.Framework.Graphics.Texture2D>;
 using Terraria.Localization;
 using System.Text;
 using log4net;
 using log4net.Appender;
 using log4net.Config;
+using CIL = Mono.Cecil.Cil.OpCodes;
 
 public sealed class AutoBuff<T> : ModBuff
 {
@@ -110,6 +112,28 @@ public sealed class OrderedProjectile : OrderedBase
 }
 
 [Autoload(false)]
+public sealed class LiveDamage : DamageClass
+{
+    internal static LiveDamage Instance;
+}
+
+[Autoload(false)]
+public sealed class LinkedProjectile : ModProjectile
+{
+    public static List<int>[] Tables;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public override void SetDefaults()
+    {
+        Projectile.DamageType = LiveDamage.Instance;
+        Projectile.width = ModContent.ItemType<SamplePlaceable>();
+        Projectile.height = Projectile.width + 2;
+    }
+
+    public override void SetStaticDefaults() => Tables[Type] = new List<int> { ModContent.ItemType<SamplePlaceable>(), Type };
+}
+
+[Autoload(false)]
 public sealed class DynamicItem : ModItem
 {
     public override void SetDefaults() => Item.width = Environment.TickCount;
@@ -138,11 +162,81 @@ public sealed class DynamicRecipe : ModItem
     }
 }
 
+namespace SetupChecks.Content
+{
+    [Autoload(false)]
+    public sealed class NamedItem : ModItem
+    {
+        public int Reads;
+        public string Current = "Torch";
+        public override string Name { get { Reads++; return Current; } }
+    }
+
+    [Autoload(false)]
+    public sealed class RedirectedTile : ModTile
+    {
+        public override string Texture => "Pack:Tiles/Other";
+    }
+}
 internal static class PackChecks
 {
     private static Terraria.Recipe Empty() => (Terraria.Recipe)Activator.CreateInstance(typeof(Terraria.Recipe),
         BindingFlags.Instance | BindingFlags.NonPublic, null, new object[] { null }, null);
 
+    private static void CompareTextureSetup()
+    {
+        var active = typeof(ContentDatabase).GetField("active", BindingFlags.NonPublic | BindingFlags.Static);
+        var item = new SetupChecks.Content.NamedItem();
+        var tile = new SetupChecks.Content.RedirectedTile();
+        string[] names = { "Torch", "Glow", "Folder.Special", "A/B", "Parts/../Bolt" };
+        (string, string, string, string) Resolve(string name, bool compiled) {
+            item.Current = name;
+            string primary = item.Texture;
+            ModContent.SplitName(primary, out var mod, out var relative);
+            string flame = compiled ? ContentDatabase.TextureVariant(item.Texture, "_Flame") : item.Texture + "_Flame";
+            ModContent.SplitName(flame, out var owner, out var alt);
+            return (mod, AssetPathHelper.CleanPath(relative), owner, AssetPathHelper.CleanPath(alt));
+        }
+        var stock = names.Select(name => Resolve(name, false)).ToArray();
+        const int count = 5000;
+        (double Ms, long Bytes) Time(bool compiled) {
+            Resolve(names[0], compiled);
+            long bytes = GC.GetAllocatedBytesForCurrentThread();
+            long start = Stopwatch.GetTimestamp();
+            for (int i = 0; i < count; i++) Resolve(names[i & 1], compiled);
+            return (Stopwatch.GetElapsedTime(start).TotalMilliseconds, GC.GetAllocatedBytesForCurrentThread() - bytes);
+        }
+        (double Ms, long Bytes) Median(bool compiled) {
+            var samples = new double[7];
+            long bytes = 0;
+            for (int i = 0; i < samples.Length; i++) (samples[i], bytes) = Time(compiled);
+            Array.Sort(samples);
+            return (samples[samples.Length / 2], bytes);
+        }
+        var before = Median(false);
+        active.SetValue(null, true);
+        typeof(ContentDatabase).GetMethod("BeginRoutes", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
+        try {
+            item.Reads = 0;
+            for (int i = 0; i < names.Length; i++)
+                if (Resolve(names[i], true) != stock[i]) throw new Exception("Entity texture qualifier, flame or relative path changed");
+            if (item.Reads != 2 * names.Length) throw new Exception("Virtual name read dropped");
+            item.Current = "Lit";
+            var candidate = ContentDatabase.TextureVariant(item.Texture, "_Flame");
+            item.Current = "Changed";
+            if (item.Texture != "SetupChecks/Content/Changed") throw new Exception("Stale item texture");
+            string domain = null, subpath = null;
+            if (ContentDatabase.SplitTexture(item.Texture, ref domain, ref subpath, new[] { ':' }))
+                throw new Exception("Reused split for nonstandard qualifiers");
+            ModContent.SplitName(candidate, out var owner, out var relative);
+            if (owner != "SetupChecks" || relative != "Content/Lit_Flame") throw new Exception("Nested request changed candidate");
+            ModContent.SplitName(tile.HighlightTexture, out owner, out relative);
+            if (owner != "Pack" || relative != "Tiles/Other_Highlight") throw new Exception("Texture override bypassed");
+            var after = Median(true);
+            Console.WriteLine($"Entity texture + flame setup ({count} pairs, median of 7): live {before.Ms:F2} ms/{before.Bytes:N0} B, compiled {after.Ms:F2} ms/{after.Bytes:N0} B");
+        }
+        finally { ContentDatabase.Finish(); }
+    }
     private static void CompareDefaults(LiteralProjectile mod)
     {
         var entity = mod.Projectile;
@@ -166,6 +260,117 @@ internal static class PackChecks
         Console.WriteLine($"Projectile defaults ({iterations} warm calls): stock {stock:F2} ms, six reflective stores {snapshot:F2} ms, typed dispatch {program:F2} ms");
     }
 
+    internal static void CheckNativeLinks()
+    {
+        var target = typeof(Terraria.Utils).GetMethod("ToDirectionInt", new[] { typeof(bool) });
+        var call = target.CreateDelegate<Func<bool, int>>();
+        var info = DetourManager.GetDetourInfo(target);
+        int binds = NativeLink.Bindings, jumps = NativeLink.Redirects;
+        int added = 0, removed = 0, bias = 10;
+        bool recurse = false, reject = false;
+        Terraria.On_Utils.orig_ToDirectionInt saved = null;
+        int First(Terraria.On_Utils.orig_ToDirectionInt orig, bool value) {
+            if (reject) throw new InvalidDataException("callback");
+            if (recurse && value) return call(false) + orig(true);
+            saved = orig;
+            return bias + orig(value);
+        }
+        static int Twice(Terraria.On_Utils.orig_ToDirectionInt orig, bool value) => orig(value) * 2;
+        Terraria.On_Utils.hook_ToDirectionInt first = First, twice = Twice;
+        void Applied(DetourInfo detour) {
+            if (detour.Method != info) return;
+            if (added == 0 && detour.Entry != first.Method) throw new Exception("On_ published its wrapper as the mod callback");
+            added++;
+        }
+        void Undone(DetourInfo detour) => removed++;
+        DetourManager.DetourApplied += Applied;
+        info.DetourUndone += Undone;
+        try {
+            Terraria.On_Utils.ToDirectionInt += first;
+            if (call(true) != 11 || NativeLink.Bindings != binds + 1 || NativeLink.Redirects <= jumps || added != 1)
+                throw new Exception("HookGen did not publish a live static adapter");
+            recurse = true;
+            if (call(true) != 10) throw new Exception("Reentry bypassed the chain");
+            recurse = false;
+            var original = saved;
+            bias = 20;
+            Terraria.On_Utils.ToDirectionInt += twice;
+            if (call(false) != 38 || NativeLink.Bindings != binds + 2 || added != 2)
+                throw new Exception("On_ order or closure changed");
+            using (var overflow = new Hook(target, twice)) {
+                if (call(false) != 76 || NativeLink.Bindings != binds + 2) throw new Exception("Busy slot did not use stock Hook");
+            }
+            Terraria.On_Utils.ToDirectionInt -= twice;
+            using (var late = new ILHook(target, context => {
+                var cursor = new ILCursor(context);
+                cursor.GotoNext(i => i.MatchLdcI4(-1));
+                cursor.Next.OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4_3;
+            })) {
+                if (call(false) != 23 || !ReferenceEquals(saved, original) || original(false) != 3) throw new Exception("orig did not follow late ILHook");
+            }
+            if (call(false) != 19 || removed != 2) throw new Exception("Late undo lost original or notification");
+            reject = true;
+            try { call(false); throw new Exception("Suppressed On_ failure"); }
+            catch (InvalidDataException) { }
+            finally { reject = false; }
+            Terraria.On_Utils.ToDirectionInt -= first;
+            if (added != 3 || removed != 3 || info.IsDetoured || call(false) != -1) throw new Exception("On_ chain leaked");
+        }
+        finally {
+            info.DetourUndone -= Undone;
+            DetourManager.DetourApplied -= Applied;
+            Terraria.On_Utils.ToDirectionInt -= twice;
+            Terraria.On_Utils.ToDirectionInt -= first;
+        }
+
+        using (var configured = new Hook(target, twice, new DetourConfig("stock On_"))) {
+            if (call(true) != 2 || NativeLink.Bindings != binds + 2) throw new Exception("Configured hook left stock path");
+        }
+        using (var held = new Hook(target, twice)) {
+            held.Undo();
+            using var later = new Hook(target, first);
+            if (call(true) != 21 || NativeLink.Bindings != binds + 4) throw new Exception("Lost or reused held slot");
+            held.Apply();
+            if (call(true) != 42) throw new Exception("On_ reapply lost next");
+            later.Undo();
+            if (call(true) != 2) throw new Exception("Middle removal left stale orig");
+        }
+
+        int RemoveSelf(Terraria.On_Utils.orig_ToDirectionInt orig, bool value) {
+            Terraria.On_Utils.ToDirectionInt -= RemoveSelf;
+            try { return orig(value); }
+            catch (InvalidOperationException ex) when (ex.Message == "Detour has been removed") { return 42; }
+        }
+        Terraria.On_Utils.ToDirectionInt += RemoveSelf;
+        try {
+            if (call(true) != 42 || call(true) != 1 || info.IsDetoured) throw new Exception("Stolen orig did not retire with its active call");
+        }
+        finally { Terraria.On_Utils.ToDirectionInt -= RemoveSelf; }
+
+        // Same real target, callback math and complete Hook constructor / Apply.
+        // Changing only the delegate signature forces the stock adapter emitter.
+        static int Stock(Func<bool, int> orig, bool value) => orig(value) * 2;
+        Func<Func<bool, int>, bool, int> baseline = Stock;
+        const int count = 12;
+        foreach (var handler in new Delegate[] { baseline, twice }) {
+            bool linked = ReferenceEquals(handler, twice);
+            using (var warm = new Hook(target, handler)) {
+                if (call(true) != 2) throw new Exception("Install benchmark changed result");
+            }
+            int before = NativeLink.Bindings;
+            long ticks = 0, bytes = 0;
+            for (int i = 0; i < count; i++) {
+                long allocated = GC.GetAllocatedBytesForCurrentThread();
+                long start = Stopwatch.GetTimestamp();
+                using var hook = new Hook(target, handler);
+                ticks += Stopwatch.GetTimestamp() - start;
+                bytes += GC.GetAllocatedBytesForCurrentThread() - allocated;
+                if (call(false) != -2) throw new Exception("Reused slot lost callback");
+            }
+            if (NativeLink.Bindings != before + (linked ? count : 0)) throw new Exception("Wrong benchmark route");
+            Console.WriteLine($"ToDirectionInt {(linked ? "static" : "stock")} install mean: {ticks * 1000.0 / Stopwatch.Frequency / count:F3} ms, {bytes / count:N0} bytes");
+        }
+    }
     internal static void CheckTrampolines()
     {
         const BindingFlags any = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
@@ -174,6 +379,28 @@ internal static class PackChecks
         int bytes = 0, count = 0;
         foreach (var type in image.GetTypes().Where(t => t.Name == "<Flashpoint>")) {
             foreach (var method in type.Methods) {
+                if (method.Name.StartsWith("Tempest_", StringComparison.Ordinal)) {
+                    string originalName = method.Name[8..].TrimEnd('1', '2', '3');
+                    var tempestTarget = type.DeclaringType.Methods.Single(m => m.Name == originalName);
+                    if (tempestTarget.Parameters.Count + (tempestTarget.HasThis ? 1 : 0) != method.Parameters.Count)
+                        throw new Exception("Invalid Tempest signature for " + originalName);
+                    continue;
+                }
+                if (method.Name.StartsWith("Cell_", StringComparison.Ordinal)) {
+                    var name = method.Name switch {
+                        "Cell_Damage2" => "Damage",
+                        "Cell_Update2" or "Cell_Update3" or "Cell_Update4" => "Update",
+                        "Cell_Tempest_ApplyEquipFunctional" => "ApplyEquipFunctional",
+                        "Cell_Tempest_DrawInventory1" or "Cell_Tempest_DrawInventory2" or "Cell_Tempest_DrawInventory3" => "DrawInventory",
+                        _ => method.Name[5..]
+                    };
+                    var sourceMethod = type.DeclaringType.Methods.Single(m => m.Name == name);
+                    int bridges = method.Body.Instructions.Count(i => i.Operand is Mono.Cecil.MethodReference call &&
+                        call.DeclaringType.Name == "NativeCells" && call.Name is not ("Splash" or "Debuff"));
+                    if (bridges == 0 || method.Parameters.Count != sourceMethod.Parameters.Count + (sourceMethod.HasThis ? 1 : 0) + bridges * 2)
+                        throw new Exception("Incorrect closure arity: " + method.Name);
+                    continue;
+                }
                 if (method.Name.StartsWith("Calamity_", StringComparison.Ordinal)) {
                     var variantSource = type.DeclaringType.Methods.Single(m => m.Name == method.Name[9..] &&
                         m.Parameters.Count + (m.HasThis ? 1 : 0) == method.Parameters.Count);
@@ -183,7 +410,7 @@ internal static class PackChecks
                     continue;
                 }
                 var body = (MethodInfo)engine.ResolveMethod(method.MetadataToken.ToInt32());
-                var source = body.DeclaringType.DeclaringType.GetMethod(body.Name, any);
+                var source = body.DeclaringType.DeclaringType.GetMethod(body.Name, any | BindingFlags.DeclaredOnly);
                 var signature = source.GetParameters().Select(p => p.ParameterType);
                 if (!source.IsStatic) signature = signature.Prepend(source.DeclaringType);
                 var original = source.GetMethodBody().GetILAsByteArray();
@@ -262,6 +489,7 @@ internal static class PackChecks
         typeof(Registrar).Assembly.GetType("FactoryCompiler").GetMethod("Write", hidden).Invoke(null, new object[] { assembly.Location, path });
         var programs = AssemblyLoadContext.Default.LoadFromAssemblyPath(path).GetType("Flashpoint.Constructors", true);
         CheckRecipes(assembly, programs.Assembly);
+        CompareTextureSetup();
         void Apply(ModType content, string name) {
             var method = content.GetType().GetMethod(name);
             programs.GetMethod("Apply" + method.MetadataToken).CreateDelegate<Action<ModType>>()(content);
@@ -293,7 +521,7 @@ internal static class PackChecks
         init.Invoke(npc, null);
         init.Invoke(literal, null);
         var types = new HashSet<Type> { item.GetType(), npc.GetType(), projectile.GetType(), literal.GetType() };
-        typeof(PackPrograms).GetMethod("BindPrograms", hidden).Invoke(null, new object[] { assembly, programs, types, true });
+        typeof(PackPrograms).GetMethod("BindPrograms", hidden).Invoke(null, new object[] { assembly, programs, types, true, ReadIndex(programs.Assembly) });
         typeof(ContentDatabase).GetField("active", hidden).SetValue(null, true);
         try {
             projectile.SetDefaults();
@@ -329,7 +557,8 @@ internal static class PackChecks
         var recipes = new[] { Empty(), Empty(), Empty(), Empty() };
         var inputs = new Dictionary<int, List<Terraria.Recipe>> {
             [7] = new() { recipes[3], recipes[0], recipes[1] },
-            [42] = new() { recipes[2], recipes[1] }
+            [42] = new() { recipes[2], recipes[1], recipes[2] },
+            [9] = new()
         };
         var tiles = new Dictionary<int, List<Terraria.Recipe>> { [4] = new() { recipes[1] } };
         StartupCache.Start(Array.Empty<TmodFile>(), offline: true);
@@ -338,17 +567,27 @@ internal static class PackChecks
         var current = new[] { Empty(), Empty(), Empty(), Empty() };
         inputs.Clear(); tiles.Clear();
         if (!StoragePlan.Restore(current, inputs, tiles, true) || !inputs[7].SequenceEqual(new[] { current[3], current[0], current[1] }) ||
-            tiles[4].Single() != current[1]) throw new Exception("Graph lost order or retained old instances");
+            !inputs.Keys.SequenceEqual(new[] { 7, 42, 9 }) || !inputs[42].SequenceEqual(new[] { current[2], current[1], current[2] }) ||
+            inputs[9].Count != 0 || tiles[4].Single() != current[1]) throw new Exception("Graph lost order or retained old instances");
         current[1].requiredTile.Add(10);
         if (StoragePlan.Restore(current, new(), new(), true)) throw new Exception("Stale tile graph reused");
         StartupCache.Reset();
         Console.WriteLine("Verified Magic Storage edge rebinding, ordering and invalidation");
     }
 
+    internal static object ReadIndex(Assembly helpers)
+    {
+        using var file = File.OpenRead(helpers.Location);
+        return Activator.CreateInstance(typeof(Registrar).Assembly.GetType("FactoryIndex", true), BindingFlags.NonPublic | BindingFlags.Instance, null, new object[] { file }, null);
+    }
+
     private static void CheckRecipes(Assembly assembly, Assembly helpers)
     {
         const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
-        var reader = typeof(RecipePlan).GetMethod("ReadPrograms", hidden);
+        var index = ReadIndex(helpers);
+        const BindingFlags member = BindingFlags.NonPublic | BindingFlags.Instance;
+        var declarations = index.GetType().GetField("Recipes", member).GetValue(index);
+        var bind = declarations.GetType().GetMethod("Bind", member).CreateDelegate<Action<Assembly, HashSet<Type>>>(declarations);
         var count = typeof(RecipePlan).GetField("applied", hidden);
         var valid = new HashSet<Type> { typeof(SampleRecipe), typeof(DynamicRecipe) };
         var events = new List<int>();
@@ -359,13 +598,13 @@ internal static class PackChecks
             (Func<ModItem, int, Terraria.Recipe>)((_, stack) => { events.Add(-stack); return Empty(); }));
         using var register = new Hook(typeof(Terraria.Recipe).GetMethod(nameof(Terraria.Recipe.Register)),
             (Func<Terraria.Recipe, Terraria.Recipe>)(r => { events.AddRange(r.requiredTile); return r; }));
-        reader.Invoke(null, new object[] { assembly, helpers, valid });
+        bind(assembly, valid);
         RecipePlan.AddRecipes(item);
         if ((int)count.GetValue(null) != 0) throw new Exception("Missing recipe dependency accepted");
         var original = events.ToArray();
         events.Clear();
         valid.Add(typeof(SampleTile));
-        reader.Invoke(null, new object[] { assembly, helpers, valid });
+        bind(assembly, valid);
         SampleRecipe.Group = 13;
         try { RecipePlan.AddRecipes(item); }
         finally { SampleRecipe.Group = 6; }
@@ -403,6 +642,26 @@ internal static class PackChecks
         finally { Terraria.RecipeGroup.recipeGroups = previous; }
         Console.WriteLine("Verified recipe programs, unloaded dependencies, detours, live groups and cleanup");
     }
+}
+
+namespace ConstructorChecks
+{
+    public abstract class Probe : ILoadable
+    {
+        public static Action<Type> Created;
+        protected Probe() => Created?.Invoke(GetType());
+        public bool IsLoadingEnabled(Mod mod) => false;
+        public void Load(Mod mod) => throw new Exception("Disabled registration ran Load");
+        public void Unload() { }
+    }
+    public sealed class A : Probe { }
+    public sealed class B : Probe { }
+    [Autoload(false)] public sealed class C : Probe { }
+    public sealed class D : Probe { }
+    public sealed class E : Probe { }
+    public sealed class F : Probe { }
+    public sealed class G : Probe { }
+    public sealed class H : Probe { }
 }
 
 public sealed class GeneratedContent : ILoadable
@@ -455,6 +714,13 @@ static class Check
                 throw new Exception("Engine prepared duplicate methods or reported the wrong total");
         Console.WriteLine($"Engine preload: {expected.Count} distinct fixture methods, complete");
     }
+
+    sealed class BaseTileHooks : GlobalTile { }
+    class OverrideTileHooks : GlobalTile { public override void AnimateTile() { } }
+    sealed class InheritedTileHooks : OverrideTileHooks { }
+    sealed class HiddenTileHooks : GlobalTile { public new void AnimateTile() { } }
+    delegate void BuildTileHooks(ref Action[] hooks, IList<GlobalTile> globals,
+        System.Linq.Expressions.Expression<Func<GlobalTile, Action>> selector);
 
     static void CheckArrayPreparation()
     {
@@ -522,6 +788,58 @@ static class Check
             run();
             return Stopwatch.GetElapsedTime(then).TotalMilliseconds;
         }
+        var owner = typeof(TileLoader).GetMethod("ResizeArrays", hidden);
+        foreach (var loader in new[] { typeof(BuffLoader), typeof(WallLoader) })
+            RuntimeHelpers.PrepareMethod(loader.GetMethod("ResizeArrays", hidden).MethodHandle);
+        var build = typeof(Terraria.ModLoader.ModLoader).GetMethod("BuildGlobalHook", hidden)
+            .MakeGenericMethod(typeof(GlobalTile), typeof(Action));
+        var stockHook = build.CreateDelegate<BuildTileHooks>();
+        var animate = typeof(GlobalTile).GetMethod(nameof(GlobalTile.AnimateTile));
+        var queries = (ConcurrentDictionary<MethodInfo, LoaderUtils.MethodOverrideQuery<GlobalTile>>)
+            typeof(LoaderUtils.MethodOverrideQuery<GlobalTile>).GetField("_cache", hidden).GetValue(null);
+        var first = new OverrideTileHooks();
+        var inherited = new InheritedTileHooks();
+        var globals = new List<GlobalTile> { first, new HiddenTileHooks(), inherited, first };
+        while (globals.Count < 80) globals.Add(new BaseTileHooks());
+        Action[] stock = null, fast = null;
+        bool Bind() => ArrayPreparation.TryBuildGlobalHook(ref fast, globals, animate.MethodHandle, owner.MethodHandle, build.MethodHandle);
+        queries.TryRemove(animate, out var prior);
+        try {
+            stockHook(ref stock, globals, g => g.AnimateTile);
+            queries.TryRemove(animate, out _);
+            if (!Bind() || !stock.SequenceEqual(fast) || !fast.Select(d => d.Target).SequenceEqual(new object[] { first, inherited, first }) ||
+                !queries[animate].Binder(inherited).Equals(fast[1]) || Bind())
+                throw new Exception("Global hook cache precedence, override binding, duplicates or registration order changed");
+            double Selectors(bool compiled) => Time(() => {
+                for (int n = 0; n < 71; n++) {
+                    queries.TryRemove(animate, out _);
+                    if (!compiled) stockHook(ref stock, globals, g => g.AnimateTile);
+                    else if (!Bind()) throw new Exception("Missed a clean tile selector");
+                }
+            });
+            Console.WriteLine($"71 uncached selectors over 80 globals: {Selectors(false):F3} vs {Selectors(true):F3} ms");
+        }
+        finally {
+            queries.TryRemove(animate, out _);
+            if (prior != null) queries[animate] = prior;
+        }
+
+        Func<ReLogic.Reflection.IdDictionary> itemIds = ReLogic.Reflection.IdDictionary.Create<Terraria.ID.ItemID, short>;
+        var source = itemIds();
+        var createId = itemIds.Method.MethodHandle;
+        reset();
+        double capture = Time(() => ArrayPreparation.CaptureIds(source, 0, createId));
+        source.Add("FixtureOnly", int.MaxValue);
+        start();
+        ReLogic.Reflection.IdDictionary liveIds = null, reference = null;
+        double publishIds = Time(() => liveIds = ArrayPreparation.TakeIds(source.Count, 0, createId));
+        double buildIds = Time(() => reference = itemIds());
+        if (liveIds == null || liveIds == source || !liveIds.Names.SequenceEqual(reference.Names) ||
+            reference.Names.Any(n => liveIds.GetId(n) != reference.GetId(n) || liveIds.GetName(reference.GetId(n)) != reference.GetName(reference.GetId(n))) ||
+            ArrayPreparation.TakeIds(source.Count, 0, createId) != null)
+            throw new Exception("ID reset leaked edits or changed aliases, order or single-use publication");
+        Console.WriteLine($"ItemID reflection: {buildIds:F3} ms vs {publishIds:F3} ms publish + {capture:F3} ms capture");
+
         const int size = 2048;
         var vanilla = new bool[size][];
         for (int i = 0; i < 693; i++) vanilla[i] = new bool[693];
@@ -570,6 +888,15 @@ static class Check
     sealed class OpenContent<T> : ModItem { }
     sealed class Ordinary { }
 
+    sealed class PairSite
+    {
+        public void Draw() { GC.KeepAlive(new short[3]); GC.KeepAlive(new Microsoft.Xna.Framework.Graphics.VertexPositionColorTexture[3]); }
+    }
+    sealed class OneSite
+    {
+        public void Draw() { GC.KeepAlive(new short[3]); GC.KeepAlive(new short[4]); }
+    }
+
     static void CheckRegistration()
     {
         var mod = new TestMod();
@@ -589,6 +916,9 @@ static class Check
             throw new Exception("Incorrect order or membership in allocation index");
         rows[0] ^= 1;
         if (narrow(types, rows) != types) throw new Exception("Mismatched discovery token accepted");
+        var sites = new[] { typeof(OneSite), typeof(PairSite) };
+        if (!narrow(sites, compile(sites)).SequenceEqual(new[] { typeof(PairSite) }))
+            throw new Exception("Tempest requireBoth scan lost the vertex/short pair or accepted a duplicate token");
         var sample = new[] { typeof(Content), typeof(AbstractContent), typeof(OpenContent<>), typeof(Ordinary), typeof(Both) };
         if (!sample.Where(FastLoad.HasAutoloader).SequenceEqual(new[] { typeof(Content), typeof(Both) }))
             throw new Exception("Incorrect autoload candidates");
@@ -675,8 +1005,8 @@ static class Check
             typeof(Registrar).Assembly.GetType("FactoryCompiler").GetMethod("Write", hidden).Invoke(null, new object[] { asm.Location, path });
             var factories = context.LoadFromAssemblyPath(path).GetType("Flashpoint.Constructors", true);
             var type = copy.GetType(nameof(GeneratedContent), true);
-            var create = factories.GetMethod("Create" + type.MetadataToken).CreateDelegate<Func<ILoadable>>();
-            typeof(Registrar).GetMethod("Bind", hidden).Invoke(null, new object[] { type, create });
+            var create = factories.GetMethod("Create" + type.MetadataToken);
+            typeof(Registrar).GetMethod("BindFactory", hidden).Invoke(null, new object[] { type, create, null });
             var owner = new FixtureMod();
             typeof(Mod).GetField("loading", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(owner, true);
             owner.TryAutoload(type);
@@ -841,6 +1171,47 @@ static class Check
                     throw new Exception("Hook order, visibility or inheritance changed");
             }
         }
+    }
+
+    static void CheckFargoOrder()
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        const BindingFlags fields = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        var types = typeof(Mono.Cecil.ModuleDefinition).Assembly.GetTypes().Take(512).ToArray();
+        var planType = typeof(FargoRegistration).GetNestedType("Plan", BindingFlags.NonPublic);
+        var plan = Activator.CreateInstance(planType, hidden, null, new object[] { types }, null);
+        var order = planType.GetMethod("Order", hidden)
+            .CreateDelegate<Func<Type[], Func<Type, string>, IComparer<string>, Type[]>>(plan);
+        var lookup = planType.GetMethod("Fields", hidden).CreateDelegate<Func<Type, FieldInfo[]>>(plan);
+        var comparer = StringComparer.InvariantCulture;
+        var active = types.Where((_, i) => i % 3 != 0).ToArray();
+        foreach (var type in active)
+            if (!lookup(type).SequenceEqual(type.GetFields(fields))) throw new Exception("Daybreak field discovery changed");
+        void Compare(Type[] selected, Func<Type, string> key)
+        {
+            var expected = selected.OrderBy(key, comparer).ToArray();
+            int calls = 0;
+            var actual = order((Type[])selected.Clone(), t => {
+                if (selected[calls++] != t) throw new Exception("Daybreak key read out of order");
+                return key(t);
+            }, comparer);
+            if (calls != selected.Length || !actual.SequenceEqual(expected)) throw new Exception("Daybreak type order changed");
+        }
+        static string Name(Type type) => type.FullName;
+        Compare(active, Name);
+        Compare(active, t => t.Name.Length.ToString());
+        Compare(new[] { active[1], active[0], active[1], typeof(Check) }, Name);
+        Compare(new[] { active[0], typeof(Check) }, Name);
+        var timer = Stopwatch.StartNew();
+        int baseline = 0, planned = 0;
+        for (int i = 0; i < 8; i++)
+            foreach (var type in active.OrderBy(Name, comparer).ToArray()) baseline += type.GetFields(fields).Length;
+        double stock = timer.Elapsed.TotalMilliseconds;
+        timer.Restart();
+        for (int i = 0; i < 8; i++)
+            foreach (var type in order((Type[])active.Clone(), Name, comparer)) planned += lookup(type).Length;
+        if (baseline != planned) throw new Exception("Daybreak field count changed");
+        Console.WriteLine($"Daybreak order + fields x8: {stock:F2} ms stock, {timer.Elapsed.TotalMilliseconds:F2} ms prepared");
     }
 
     static int OperandSample(int value) => Math.Abs(value) + Math.Abs(value - 1);
@@ -1079,10 +1450,62 @@ static class Check
         if (ContentDatabase.Evaluate(code, ref pos, out _, out _)) throw new Exception("Dynamic call was folded");
     }
 
+    static void CheckVanillaDeclarations(Mono.Cecil.ModuleDefinition engine)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var recipe = typeof(Terraria.Recipe);
+        var methods = engine.GetType(recipe.FullName).Methods;
+        var original = methods.Single(m => m.Name == "SetupRecipes").Body;
+        var setup = methods.Single(m => m.Name == "SetupRecipeDeclarations").Body;
+        var run = recipe.GetMethod("RunRecipeDeclarations", hidden).CreateDelegate<Action<string>>();
+        var current = recipe.GetField("currentRecipe", hidden);
+        var wood = recipe.GetField("anyWood", BindingFlags.NonPublic | BindingFlags.Instance);
+        var reset = recipe.GetMethod("ResetCurrentRecipe", hidden).CreateDelegate<Action>();
+        var previous = current.GetValue(null);
+        try {
+            reset();
+            var first = (Terraria.Recipe)current.GetValue(null);
+            reset();
+            var next = (Terraria.Recipe)current.GetValue(null);
+            var old = next.requiredItem[0];
+            var replacement = new Terraria.Item();
+            int events = 0;
+            using var defaults = new Hook(typeof(Terraria.Item).GetMethod("SetDefaults", new[] { typeof(int) }),
+                (Action<Terraria.Item, int>)((item, id) => {
+                    switch (events++) {
+                        case 0 when id == 8 && item == first.createItem: current.SetValue(null, next); break;
+                        case 1 when id == 23 && item == old && next.createItem.stack == 3: next.requiredItem[0] = replacement; break;
+                        case 2 when id == 9 && item == next.requiredItem[1] && replacement.stack == 1: break;
+                        default: throw new Exception("Vanilla declaration used a stale receiver or changed default order");
+                    }
+                }));
+            using var register = new Hook(recipe.GetMethod("AddRecipe", hidden), (Action)(() => {
+                if (events++ != 3 || !(bool)wood.GetValue(next)) throw new Exception("Vanilla registration preceded its inputs");
+            }));
+            // First pinned recipe: three defaults, two stack stores, anyWood, register.
+            var torch = ((string)setup.Instructions.First(i => i.OpCode.Code == Mono.Cecil.Cil.Code.Ldstr).Operand)[..14];
+            void Replay() {
+                current.SetValue(null, first);
+                next.createItem.stack = replacement.stack = 0;
+                next.requiredItem[0] = old;
+                wood.SetValue(next, false);
+                events = 0;
+                run(torch);
+                if (events != 4 || old.stack != 0 || first.createItem.stack != 0) throw new Exception("Vanilla declaration lost a callback or wrote a stale slot");
+            }
+            Replay();
+            var timer = Stopwatch.StartNew();
+            for (int i = 0; i < 256; i++) Replay();
+            Console.WriteLine($"Vanilla setup IL {original.CodeSize:N0} -> {setup.CodeSize:N0} bytes; 256 hooked declarations with receiver swaps {timer.Elapsed.TotalMilliseconds:F2} ms");
+        }
+        finally { current.SetValue(null, previous); }
+    }
+
     static void CheckTemplates()
     {
         StartupCache.Start(Array.Empty<TmodFile>(), offline: true);
         using var engine = Mono.Cecil.ModuleDefinition.ReadModule(typeof(Terraria.Item).Assembly.Location);
+        CheckVanillaDeclarations(engine);
         typeof(ItemTemplates).GetMethod("Compile", BindingFlags.NonPublic | BindingFlags.Static).Invoke(null, new object[] { engine });
         ItemTemplates.Load();
         int tested = 0;
@@ -1100,9 +1523,19 @@ static class Check
                 tested++;
             }
         }
+        int limit = Terraria.Item.CommonMaxStack;
+        try {
+            Terraria.Item.CommonMaxStack = 731;
+            if (!ItemTemplates.Apply(actual, 2, 1) || actual.maxStack != 731 || actual.createTile != 0 || !actual.consumable)
+                throw new Exception("Placeable item captured a stale stack limit");
+            using var detour = new Hook(typeof(Terraria.Item).GetMethod("SetDefaults1"),
+                (Action<Terraria.Item, int>)((target, type) => target.createTile = type + 100));
+            if (ItemTemplates.Apply(actual, 2, 1)) throw new Exception("Late vanilla item detour bypassed");
+        }
+        finally { Terraria.Item.CommonMaxStack = limit; }
         ItemTemplates.Finish();
         if (tested == 0 || ItemTemplates.Apply(actual, 1, 1)) throw new Exception("Invalid template lifetime");
-        Console.WriteLine($"Verified {tested} constant item cases against original defaults");
+        Console.WriteLine($"Verified {tested} vanilla field templates against original defaults, live stack limits and late hooks");
         var cache = StartupCache.Current;
         void Verify(int[] outputs) {
             var result = RecipePlan.Compile(outputs, 4, cache);
@@ -1162,13 +1595,22 @@ static class Check
         public override void NetReceive(BinaryReader reader) { Receives++; Value = reader.BaseStream.Length == 0 ? -1 : reader.ReadInt32(); }
     }
 
+    sealed class FieldGlobal : GlobalItem
+    {
+        public bool Flag;
+        public int Value;
+        public override void NetSend(Terraria.Item item, BinaryWriter writer) { writer.Write(Flag); writer.Write(Value); }
+        public override void NetReceive(Terraria.Item item, BinaryReader reader) { Flag = reader.ReadBoolean(); Value = reader.ReadInt32(); }
+    }
+
     sealed class RecipeGlobal : GlobalItem
     {
         public int Sends, Receives;
         public override void NetSend(Terraria.Item item, BinaryWriter writer) { Sends++; writer.Write(item.stack); }
         public override void NetReceive(Terraria.Item item, BinaryReader reader)
         {
-            if (reader.ReadInt32() != item.stack) throw new Exception("Recipe global frame shifted");
+            if (reader.BaseStream.Position != 0 || reader.BaseStream.Length != 4 || reader.ReadInt32() != item.stack)
+                throw new Exception("Recipe global frame shifted or lost isolation");
             Receives++;
         }
     }
@@ -1178,6 +1620,7 @@ static class Check
         var item = new Terraria.Item { netID = 530, type = 1, prefix = 3, stack = 200, favorited = true, shopCustomPrice = 23, shopSpecialCurrency = 17 };
         var modItem = typeof(Terraria.Item).GetProperty(nameof(Terraria.Item.ModItem));
         Payload next = null;
+        Action duringDefaults = null;
         int defaults = 0;
         using var reset = new Hook(typeof(Terraria.Item).GetMethod(nameof(Terraria.Item.netDefaults)),
             (Action<Terraria.Item, int>)((target, id) => {
@@ -1187,6 +1630,7 @@ static class Check
                 target.shopCustomPrice = null;
                 target.shopSpecialCurrency = -1;
                 if (next != null) modItem.SetValue(target, next);
+                duringDefaults?.Invoke();
                 defaults++;
             }));
         using var prefix = new Hook(typeof(Terraria.Item).GetMethod(nameof(Terraria.Item.Prefix), new[] { typeof(int) }),
@@ -1232,7 +1676,8 @@ static class Check
             var oldSend = send.GetValue(null);
             var oldReceive = receive.GetValue(null);
             var global = new RecipeGlobal();
-            typeof(Terraria.Item).GetField("_globals", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(item, Array.Empty<GlobalItem>());
+            var instances = typeof(Terraria.Item).GetField("_globals", BindingFlags.Instance | BindingFlags.NonPublic);
+            instances.SetValue(item, Array.Empty<GlobalItem>());
             typeof(GlobalType<GlobalItem>).GetProperty("PerEntityIndex").SetValue(global, (short)-1);
             var list = GlobalHookList<GlobalItem>.Create<Action<Terraria.Item, BinaryWriter>>(g => g.NetSend);
             var globals = new GlobalItem[] { global };
@@ -1251,6 +1696,57 @@ static class Check
                 RecipeItems.Refresh(item, false);
                 if (next.Sends != 2 || next.Receives != 3 || next.Value != 42 || global.Sends != 4 || global.Receives != 4)
                     throw new Exception("Empty or live recipe payload callback skipped");
+
+                next = null;
+                modItem.SetValue(item, null);
+                // Five common fixed frames (the Fargo mix normally carries five
+                // globals, even on vanilla items). Replace every receiver on reset.
+                var senders = Enumerable.Range(0, 5).Select(i => new FieldGlobal { Flag = i % 2 == 0, Value = i * 110003 - 7 }).ToArray();
+                var receivers = senders.Select(_ => new FieldGlobal()).ToArray();
+                for (short i = 0; i < senders.Length; i++)
+                    typeof(GlobalType<GlobalItem>).GetProperty("PerEntityIndex").SetValue(senders[i], i);
+                typeof(GlobalHookList<GlobalItem>).GetField("hookGlobalsByType", BindingFlags.Instance | BindingFlags.NonPublic)
+                    .SetValue(list, new GlobalItem[][] { globals, senders });
+                instances.SetValue(item, senders);
+                duringDefaults = () => instances.SetValue(item, receivers);
+                RecipeItems.Refresh(item, false);
+                duringDefaults = null;
+                for (int i = 0; i < receivers.Length; i++)
+                    if (receivers[i].Flag != senders[i].Flag || receivers[i].Value != senders[i].Value)
+                        throw new Exception("Fixed global fields crossed instances or changed order");
+                receivers[2].Value = 938;
+                RecipeItems.Refresh(item, false);
+                if (receivers[2].Value != 938 || senders[2].Value == 938) throw new Exception("Recipe global payload or instance was cached");
+                item.Refresh(false);
+                stock = Measure(false);
+                fast = Measure(true);
+                Console.WriteLine($"Recipe IO, {iterations} five-global refreshes (defaults isolated): stock {stock.Ms:F2} ms/{stock.Bytes:N0} B, direct {fast.Ms:F2} ms/{fast.Bytes:N0} B");
+
+                int reads = 0;
+                using (var detour = new Hook(typeof(FieldGlobal).GetMethod(nameof(GlobalItem.NetReceive)),
+                    (Action<FieldGlobal, Terraria.Item, BinaryReader>)((target, _, reader) => {
+                        if (reader.BaseStream.Position != 0 || reader.BaseStream.Length != 5 || reader.ReadBoolean() != target.Flag ||
+                            reader.ReadInt32() != target.Value) throw new Exception("Late global hook saw a shared reader or invalid bytes");
+                        reads++;
+                    }))) RecipeItems.Refresh(item, false);
+                if (reads != 5) throw new Exception("Late global receive hook missed a frame");
+
+                Hook late = null;
+                int headers = 0;
+                duringDefaults = () => late = new Hook(typeof(Terraria.ModLoader.IO.ItemIO).GetMethod("ReceiveModData"),
+                    (Action<Action<Terraria.Item, BinaryReader>, Terraria.Item, BinaryReader>)((original, target, reader) => {
+                        long offset = reader.BaseStream.Position;
+                        reader.BaseStream.Position = 0;
+                        if (reader.Read7BitEncodedInt() != 530 || reader.Read7BitEncodedInt() != 3 || reader.Read7BitEncodedInt() != target.stack ||
+                            !reader.ReadBoolean() || offset != reader.BaseStream.Position || reader.ReadByte() != 0)
+                            throw new Exception("Late recipe hook lost the stock header or empty mod frame");
+                        reader.BaseStream.Position = offset;
+                        headers++;
+                        original(target, reader);
+                    }));
+                try { RecipeItems.Refresh(item, false); }
+                finally { late?.Dispose(); }
+                if (headers != 1 || receivers[2].Value != 938) throw new Exception("Late recipe hook replayed or lost data");
             }
             finally { send.SetValue(null, oldSend); receive.SetValue(null, oldReceive); }
         }
@@ -1296,6 +1792,169 @@ static class Check
         if (changed(-3) != 2 || original(-3) != 7) throw new Exception("Stale method after re-emitting a changed hook");
         if (!EmitDuplicate(17).SequenceEqual(new[] { 17, 17 }) || !EmitDuplicate("text").SequenceEqual(new[] { "text", "text" }))
             throw new Exception("Generic context leaked across clones");
+    }
+
+    static void CheckMusicBooks(string path)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var file = Startup.Archive(path);
+        using var lease = file.Open();
+        var entries = file.Where(e => e.Name.EndsWith(".ogg", StringComparison.Ordinal)).Take(6).ToArray();
+        if (entries.Length == 0) return;
+        static float[] Decode(NVorbis.VorbisReader reader) {
+            var samples = new float[4096 * reader.Channels];
+            int count = reader.ReadSamples(samples, 0, samples.Length);
+            Array.Resize(ref samples, count);
+            return samples;
+        }
+        var reference = new List<float[]>();
+        foreach (var entry in entries) {
+            using var stock = new NVorbis.VorbisReader(file.GetStream(entry, true), true);
+            reference.Add(Decode(stock));
+        }
+        var hits = typeof(MusicBooks).GetField("reused", hidden);
+        typeof(MusicBooks).GetMethod("Start", hidden).Invoke(null, null);
+        try {
+            for (int i = 0; i < entries.Length; i++) {
+                using var a = new NVorbis.VorbisReader(file.GetStream(entries[i], true), true);
+                using var b = new NVorbis.VorbisReader(file.GetStream(entries[i], true), true);
+                if (!Decode(a).SequenceEqual(reference[i]) || b.SamplePosition != 0 || !Decode(b).SequenceEqual(reference[i]))
+                    throw new Exception("Vorbis table reuse changed decoded samples or shared position");
+                long position = b.SamplePosition;
+                a.SamplePosition = 0;
+                if (position != b.SamplePosition || !Decode(a).SequenceEqual(reference[i])) throw new Exception("Independent seek changed playback");
+            }
+            if (file.Name == "CalamityHunt" && (int)hits.GetValue(null) == 0) throw new Exception("No setup packets shared");
+            Console.WriteLine($"Verified {entries.Length} independent Vorbis tracks, {hits.GetValue(null)} table hits");
+        }
+        finally { MusicBooks.Finish(); }
+        if ((int)hits.GetValue(null) != 0) throw new Exception("Music setup survived cleanup");
+    }
+
+    static void CheckNoxusRegistration(Assembly code, string path)
+    {
+        if (code.ManifestModule.ModuleVersionId != new Guid("90c999de-75fd-46fe-aa1b-fbfc3e5f4dbe")) return;
+        var file = Startup.Archive(path);
+        using var lease = file.Open();
+        var type = code.GetType("NoxusBoss.NoxusBoss", true);
+        var mod = (Mod)RuntimeHelpers.GetUninitializedObject(type);
+        typeof(Mod).GetProperty("File", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(mod, file);
+        var singleton = typeof(Mod).Assembly.GetType("Terraria.ModLoader.ContentInstance`1", true).MakeGenericType(type).GetProperty("Instance");
+        var previous = singleton.GetValue(null);
+        var tree = code.GetType("NoxusBoss.Core.DialogueSystem.DialogueTree", true);
+        var root = tree.GetField("Root");
+        var lines = tree.GetField("PossibleDialogue");
+        var text = root.FieldType.GetProperty("TextKey");
+        var requests = new[] {
+            ("SolynErrorFallback", "ErrorMessage1"), ("SolynDawnDialogue", "Start"), ("SolynIntroduction", "Start"),
+            ("StargazeQuest", "Solyn1"), ("StargazeQuestCompletion", "Response1"), ("PostNamelessDiscussion", "Apology1"),
+            ("PermafrostKeepDiscussion_BeforeOpening", "Start"), ("SolynDawnDialogue", "Start")
+        };
+        (List<(string, string)> Keys, double Ms, long Bytes) Run() {
+            var result = new List<(string, string)>();
+            long bytes = GC.GetAllocatedBytesForCurrentThread();
+            long start = Stopwatch.GetTimestamp();
+            LoadProfile.Callback(_ => {
+                foreach (var (prefix, key) in requests) {
+                    var instance = Activator.CreateInstance(tree, "Mods.NoxusBoss.Solyn." + prefix + ".", key);
+                    var rows = (IDictionary)lines.GetValue(instance);
+                    if (rows[key] == null || rows[key] != root.GetValue(instance)) throw new Exception("Changed Solyn root");
+                    foreach (DictionaryEntry row in rows) result.Add(((string)row.Key, (string)text.GetValue(row.Value)));
+                }
+            }, mod);
+            return (result, Stopwatch.GetElapsedTime(start).TotalMilliseconds, GC.GetAllocatedBytesForCurrentThread() - bytes);
+        }
+        var hooks = new List<ILHook>();
+        try {
+            singleton.SetValue(null, mod);
+            Run();
+            var baseline = Run();
+            long start = Stopwatch.GetTimestamp();
+            typeof(NoxusRegistration).GetMethod("Prepare", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { code, hooks });
+            var setup = Stopwatch.GetElapsedTime(start);
+            var replay = Run();
+            if (hooks.Count != 1 || !baseline.Keys.SequenceEqual(replay.Keys) || replay.Bytes >= baseline.Bytes)
+                throw new Exception("Solyn registration changed order or reparsed every conversation");
+            Console.WriteLine($"Solyn x{requests.Length}: stock {baseline.Ms:F2} ms/{baseline.Bytes} B, shared {replay.Ms:F2} ms/{replay.Bytes} B, hook {setup.TotalMilliseconds:F2} ms");
+            var read = code.GetType("NoxusBoss.Core.Utilities.Utilities", true).GetMethod("GetFileBytesThreadSafe");
+            using (new ILHook(read, il => {
+                var c = new ILCursor(il).GotoNext(MoveType.AfterLabel, i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+                c.EmitDelegate<Func<byte[], byte[]>>(bytes => Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(bytes).Replace("SolynDawnDialogue", "SolynNoonDialogue")));
+            })) {
+                LoadProfile.Callback(_ => {
+                    var changed = Activator.CreateInstance(tree, "Mods.NoxusBoss.Solyn.SolynNoonDialogue.", "Start");
+                    if ((string)text.GetValue(root.GetValue(changed)) != "Mods.NoxusBoss.Solyn.SolynNoonDialogue.Start")
+                        throw new Exception("Solyn ignored changed file contents");
+                }, mod);
+            }
+            int calls = 0;
+            var parse = Assembly.Load("Hjson").GetType("Hjson.HjsonValue", true).GetMethod("Parse", new[] { typeof(string) });
+            using (new ILHook(parse, il => new ILCursor(il).EmitDelegate<Action>(() => calls++))) {
+                if (!Run().Keys.SequenceEqual(baseline.Keys) || calls != requests.Length) throw new Exception("Solyn ignored a parser hook");
+            }
+            calls = 0;
+            using var late = new ILHook(tree.GetConstructors().Single(), il => {
+                var c = new ILCursor(il);
+                c.GotoNext(MoveType.AfterLabel, i => i.Operand is Mono.Cecil.MethodReference { Name: "Parse", DeclaringType.FullName: "Hjson.HjsonValue" });
+                c.EmitDelegate<Action>(() => calls++);
+            });
+            if (!Run().Keys.SequenceEqual(baseline.Keys) || calls != requests.Length) throw new Exception("Late Solyn edit bypassed");
+        }
+        finally {
+            foreach (var hook in hooks) hook.Dispose();
+            singleton.SetValue(null, previous);
+        }
+    }
+
+    sealed class StarFixture
+    {
+        public readonly Microsoft.Xna.Framework.Vector2 Area;
+        public readonly List<Microsoft.Xna.Framework.Vector2> StarPoints;
+        public readonly List<Terraria.DataStructures.LineSegment> Lines;
+        public StarFixture(Microsoft.Xna.Framework.Vector2 area, List<Microsoft.Xna.Framework.Vector2> points,
+            List<Terraria.DataStructures.LineSegment> lines) => (Area, StarPoints, Lines) = (area, points, lines);
+    }
+
+    static void CheckPresentationRecords()
+    {
+        const BindingFlags hidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var compile = typeof(Presentation).GetMethod("CompileStars", hidden).CreateDelegate<Func<byte[], int, int, byte[]>>();
+        var restore = typeof(Presentation).GetMethod("RestoreStars", hidden).CreateDelegate<Func<IDictionary, byte[], bool>>();
+        const int width = 128, height = 96;
+        var rgba = new byte[4 * width * height];
+        void Mark(int x, int y, int channel) => rgba[4 * (x + width * y) + channel] = 1;
+        Mark(10, 2, 0); Mark(4, 3, 0); Mark(4, 26, 0); Mark(7, 1, 2);
+        for (int i = 0; i < 6; i++) Mark(2 + i, 3, 1);
+        for (int i = 0; i < 5; i++) Mark(10 + i, 2 + i, 1);
+        for (int i = 0; i < 4; i++) Mark(i, 0, 1); // Endpoint at the origin: omitted.
+        for (int i = 0; i < 3; i++) Mark(i, 15, 1);
+        var record = compile(rgba.ToArray(), width, height);
+        var table = new Dictionary<string, StarFixture> { ["Other"] = null };
+        if (!restore(table, record) || !table.ContainsKey("Other")) throw new Exception("Lost existing constellation");
+        var eye = table["XerocEye"];
+        static Microsoft.Xna.Framework.Vector2 V(int x, int y) => new(x, y);
+        if (eye.Area != V(width, height) || !eye.StarPoints.SequenceEqual(new[] { V(4, 3), V(4, 26), V(10, 2) }) ||
+            eye.Lines.Count != 2 || eye.Lines[0].Start != V(2, 3) || eye.Lines[0].End != V(7, 3) ||
+            eye.Lines[1].Start != V(10, 2) || eye.Lines[1].End != V(14, 6)) throw new Exception("XerocEye traversal changed");
+        if (restore(table, record[..^1]) || restore(table, record[1..]) || table["XerocEye"] != eye ||
+            compile(rgba, width - 1, height) != null || compile(Enumerable.Repeat((byte)1, 16).ToArray(), 2, 2) != null)
+            throw new Exception("Unsafe constellation record or input admitted");
+        const int count = 64;
+        var inputs = Enumerable.Range(0, count).Select(_ => rgba.ToArray()).ToArray();
+        long start = Stopwatch.GetTimestamp();
+        foreach (var pixels in inputs) compile(pixels, width, height);
+        var build = Stopwatch.GetElapsedTime(start);
+        start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < count; i++) restore(table, record);
+        var replay = Stopwatch.GetElapsedTime(start);
+        Console.WriteLine($"XerocEye CPU x{count}: raw extraction {build.TotalMilliseconds:F3} ms vs replay {replay.TotalMilliseconds:F3} ms");
+
+        var resolve = typeof(ResourcePlan).GetMethod("HuntPath", hidden).CreateDelegate<Func<string, bool, string>>();
+        const string file = "Assets/Textures/Items/Misc/TrailblazerBackpack_Back.rawimg";
+        if (resolve(file, true) != "Content/Items/Misc/TrailblazerBackpack_Back" || resolve(file, false) != file[..^7] ||
+            resolve("Assets/Effects/SpaceHole.xnb", false) != "Assets/Effects/SpaceHole" ||
+            resolve("Assets/Effects/SpaceHole.fxc", true) != null || resolve("Assets/Textures/Other.png", true) != null ||
+            resolve("Other/Trailblazer.rawimg", false) != null) throw new Exception("Hunt prefetch changed a logical asset key");
     }
 
     static void CheckMedia()
@@ -1349,6 +2008,36 @@ static class Check
         Console.WriteLine("Verified opcode expansion, indexed branches and PCM duration fallback");
     }
 
+    static void CheckFixedRefresh(string path, TmodFile file)
+    {
+        string mods = Path.GetDirectoryName(path);
+        string dir = Directory.CreateDirectory(Path.Combine(mods, "FixedPacks", "server-refresh")).FullName;
+        string manifest = Path.Combine(dir, "pack.json");
+        string image = Path.Combine(dir, "Indexed.dll");
+        string[] enabled = { "Indexed" };
+        string engine = $"{typeof(Mod).Module.ModuleVersionId}:{typeof(FixedPack).Module.ModuleVersionId}:{Environment.Version}";
+        var snapshot = new { Engine = engine, Images = new { Indexed = new { Archive = Convert.ToHexString(file.Hash) } } };
+        File.WriteAllText(manifest, System.Text.Json.JsonSerializer.Serialize(snapshot));
+        File.Copy(typeof(Check).Assembly.Location, image);
+        if (FixedPack.IsCurrent("refresh", mods, enabled)) throw new Exception("Missing constructor image accepted");
+        File.Copy(image, image + ".factories");
+        if (!FixedPack.IsCurrent("refresh", mods, enabled) || FixedPack.IsCurrent("refresh", mods, new[] { "Other" }))
+            throw new Exception("Fixed selection mismatch");
+        var stamp = File.GetLastWriteTimeUtc(path);
+        var bytes = File.ReadAllBytes(path);
+        using (var reader = new BinaryReader(File.OpenRead(path))) {
+            reader.ReadUInt32();
+            reader.ReadString();
+            bytes[reader.BaseStream.Position] ^= 1;
+        }
+        File.WriteAllBytes(path, bytes);
+        File.SetLastWriteTimeUtc(path, stamp);
+        if (FixedPack.IsCurrent("refresh", mods, enabled)) throw new Exception("Updated archive did not invalidate fixed pack");
+        File.WriteAllText(manifest, "{");
+        if (FixedPack.IsCurrent("refresh", mods, enabled)) throw new Exception("Broken manifest accepted");
+        Console.WriteLine("Verified automatic refresh on archive, selection, helper and manifest changes");
+    }
+
     static void CheckArchive()
     {
         const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
@@ -1374,6 +2063,7 @@ static class Check
         Startup.Precheck(file);
         if (!Startup.CheckArchive(file)) throw new Exception("Valid archive rejected");
         var original = File.ReadAllBytes(path);
+        CheckFixedRefresh(path, file);
         var damaged = original.ToArray();
         damaged[^1] ^= 1;
         File.WriteAllBytes(path, damaged);
@@ -1395,6 +2085,7 @@ static class Check
         VerifyAssets(file);
         CheckRegistrationPlan(file);
         CheckRegistrationBatch(file);
+        CheckDirectBlocks(file);
         var reopened = Archive(null);
         using (reopened.Open()) VerifyAssets(reopened);
         StartupCache.Reset();
@@ -1440,6 +2131,17 @@ static class Check
         }
         Verify(false);
         Verify(true);
+        var write = typeof(StartupCache).GetMethod("WriteImages", BindingFlags.Static | BindingFlags.NonPublic)
+            .CreateDelegate<Action<string, byte[], KeyValuePair<long, ArraySegment<byte>>[], CancellationToken>>();
+        var savedImages = Path.Combine(folder, "textures");
+        var priorImages = File.ReadAllBytes(savedImages);
+        var entries = new[] { KeyValuePair.Create(7L, new ArraySegment<byte>(pixels, 16, 64)) };
+        write(folder, key, entries, new CancellationToken(true));
+        if (!File.ReadAllBytes(savedImages).SequenceEqual(priorImages) || Directory.EnumerateFiles(folder, "textures*").Any(p => p != savedImages))
+            throw new Exception("Cancellation published a partial texture file");
+        using (File.OpenRead(savedImages)) write(folder, key, entries, default);
+        if (!File.ReadAllBytes(savedImages).SequenceEqual(priorImages) || Directory.EnumerateFiles(folder, "textures*").Any(p => p != savedImages))
+            throw new Exception("A failed texture replacement damaged the old cache");
         foreach (string slot in new[] { "textures", Forge.Slot(file) + ".types" }) {
             string saved = Path.Combine(folder, slot);
             var corrupt = File.ReadAllBytes(saved);
@@ -1484,11 +2186,127 @@ static class Check
         other.Classify(file, types, key, () => null);
         if (other.IndexHits != 1) throw new Exception("Changed dependency reused old metadata");
         Console.WriteLine("Verified persistent startup data, damage recovery and pack invalidation");
+        CheckRegistrationPreparation(Path.Combine(folder, "init-schedule"), Archive);
+    }
+
+    static void CheckRegistrationPreparation(string folder, Func<string, TmodFile> archive)
+    {
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var files = Enumerable.Range(0, 8).Select(_ => archive(null)).ToArray();
+        foreach (var file in files) using (file.Open()) { }
+        using var first = files[0].Open();
+        using var second = files[1].Open();
+        var cache = new StartupCache(folder, files, offline: true);
+        var current = typeof(StartupCache).GetProperty("Current");
+        var field = typeof(StartupCache).GetField("Registration", hidden);
+        var type = field.FieldType;
+        var keys = (ConditionalWeakTable<TmodFile, byte[]>)typeof(Forge).GetField("Keys", BindingFlags.Static | BindingFlags.NonPublic).GetValue(null);
+        var key = System.Security.Cryptography.SHA256.HashData(files[0].Hash);
+        foreach (var file in files) keys.Add(file, key);
+        var save = typeof(StartupCache).GetMethod("Save", hidden).CreateDelegate<SaveHint>(cache);
+        var read = typeof(ResourcePlan).GetMethod("ReadDemand", BindingFlags.Static | BindingFlags.NonPublic)
+            .CreateDelegate<Func<StartupCache, string, byte[], List<(int Token, string[] Paths)>>>();
+        string slot = Forge.Slot(files[0]);
+        string locale = slot + "." + GameCulture.DefaultCulture.Name + ".lang";
+        using var table = new MemoryStream();
+        using var writer = new BinaryWriter(table);
+        for (int i = 0; i < 1024; i++) { writer.Write("Mods.Indexed.Type." + i); writer.Write("Title " + i); }
+        var text = table.ToArray();
+        table.SetLength(0);
+        for (int i = 0; i < 256; i++) { writer.Write(i); writer.Write(2); writer.Write("prepared"); writer.Write("missing" + i); }
+        save(slot + ".demand", table.ToArray(), key);
+        save(locale, text, key);
+        var hints = new int[2 * files.Length];
+        for (int i = 0; i < files.Length; i++) hints[2 * i] = (files.Length - i) * 100;
+        save("registration-prep.linked", System.Runtime.InteropServices.MemoryMarshal.AsBytes(hints.AsSpan()), null);
+        var changes = new HashSet<(string, string)>();
+        object Schedule()
+        {
+            var plan = Activator.CreateInstance(type, hidden, null, new object[] { cache, files.Length }, null);
+            field.SetValue(cache, plan);
+            return plan;
+        }
+        try {
+            Loading.Clear();
+            current.SetValue(null, cache);
+            var plan = Schedule();
+            var deadline = type.GetMethod("Deadline", hidden).CreateDelegate<Func<int, int>>(plan);
+            if (deadline(0) <= deadline(1)) throw new Exception("Forgot learned asset deadlines");
+            type.GetMethod("Begin", hidden).Invoke(plan, null);
+            ((Task)type.GetField("workers", hidden).GetValue(plan)).GetAwaiter().GetResult();
+            // A miss after preparation must not accidentally pass via the live cache.
+            save(locale, Array.Empty<byte>(), key);
+            changes.Add(("Indexed", "Localization/en-US.hjson"));
+            if (!Loading.Translate(files[0], GameCulture.DefaultCulture, changes).SequenceEqual(new[] { ("Greeting", "Hello") }))
+                throw new Exception("Scheduled language table masked developer edits");
+            changes.Clear();
+            var ready = Loading.Translate(files[0], GameCulture.DefaultCulture, changes);
+            if (ready.Count != 1024 || ready[1023] != ("Mods.Indexed.Type.1023", "Title 1023"))
+                throw new Exception("Lost prepared language order");
+            keys.AddOrUpdate(files[1], System.Security.Cryptography.SHA256.HashData(key));
+            if (!Loading.Translate(files[1], GameCulture.DefaultCulture, changes).SequenceEqual(new[] { ("Greeting", "Hello") }))
+                throw new Exception("Changed dependency closure consumed a scheduled language table");
+            var take = type.GetMethod("TakeDemand", hidden).CreateDelegate<Func<TmodFile, List<(int Token, string[] Paths)>>>(plan);
+            var rows = take(files[0]);
+            if (rows == null || rows.Count != 256 || rows[17].Token != 17 || !rows[17].Paths.SequenceEqual(new[] { "prepared", "missing17" }) ||
+                take(files[0]) != null || take(files[1]) != null) throw new Exception("Incorrect resource handoff or stale owner");
+            keys.AddOrUpdate(files[1], key);
+            save(locale, text, key);
+            double Run(bool parallel)
+            {
+                Loading.Clear();
+                current.SetValue(null, cache);
+                field.SetValue(cache, null);
+                var run = parallel ? Schedule() : null;
+                var begin = parallel ? type.GetMethod("Begin", hidden).CreateDelegate<Action>(run) : null;
+                var visit = parallel ? type.GetMethod("Visit", hidden).CreateDelegate<Action<int>>(run) : null;
+                var consume = parallel ? type.GetMethod("TakeDemand", hidden).CreateDelegate<Func<TmodFile, List<(int Token, string[] Paths)>>>(run) : null;
+                var stop = parallel ? type.GetMethod("Stop", hidden).CreateDelegate<Action>(run) : null;
+                long start = Stopwatch.GetTimestamp();
+                begin?.Invoke();
+                for (int i = 0; i < files.Length; i++) {
+                    if (i == files.Length - 1) stop?.Invoke();
+                    visit?.Invoke(i);
+                    var paths = consume?.Invoke(files[i]) ?? read(cache, slot, key);
+                    var translations = Loading.Translate(files[i], GameCulture.DefaultCulture, changes);
+                    if (paths[255].Paths[1] != "missing255" || translations[511].Value != "Title 511")
+                        throw new Exception("Scheduled metadata differs from serial decode");
+                }
+                return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            }
+            Run(false); Run(true);
+            var serial = new double[7];
+            var scheduled = new double[7];
+            for (int i = 0; i < serial.Length; i++) {
+                if (i % 2 == 0) serial[i] = Run(false);
+                scheduled[i] = Run(true);
+                if (i % 2 != 0) serial[i] = Run(false);
+            }
+            Array.Sort(serial); Array.Sort(scheduled);
+            Console.WriteLine($"Registration preparation (median of 7): 8 x 1024 translations + 256 texture groups, serial {serial[3]:F2} ms, scheduled including drain {scheduled[3]:F2} ms");
+            var cancel = Schedule();
+            type.GetMethod("Begin", hidden).Invoke(cancel, null);
+            StartupCache.Reset();
+            if (!((Task)type.GetField("workers", hidden).GetValue(cancel)).IsCompletedSuccessfully)
+                throw new Exception("Registration preparation survived reset");
+        }
+        finally { Loading.Clear(); }
     }
 
     static void CheckAssetReaders()
     {
         const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var priority = typeof(AssetPrediction).GetMethod("Priority", hidden).CreateDelegate<Func<long, int, int, bool, double>>();
+        long ms = Stopwatch.Frequency / 1000;
+        double small = priority(ms, 4096, -1, false);
+        if (small <= priority(ms, 8 << 20, -1, false) || small >= priority(20 * ms, 32 << 20, -1, false) ||
+            small >= priority(ms, 4096, 100, false) || priority(0, 4096, 0, true) <= priority(0, 4096, 500, true))
+            throw new Exception("Prediction lost byte, long-wait, repeat or hidden-wait priority");
+        long start = Stopwatch.GetTimestamp();
+        double total = 0;
+        for (int i = 0; i < 1024; i++) total += priority(i * ms, i << 14, i, i % 2 == 0);
+        if (!double.IsFinite(total)) throw new Exception("Invalid prediction score");
+        Console.WriteLine($"Ranked 1024 asset costs in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F3} ms");
         var supports = typeof(AssetPrediction).GetMethod("Supports", hidden);
         var kind = supports.GetParameters()[2].ParameterType;
         var readers = new AssetReaderCollection();
@@ -1502,13 +2320,21 @@ static class Check
         using var xnb = new XnbReader(new Microsoft.Xna.Framework.GameServiceContainer());
         readers.RegisterReader(xnb, ".xnb");
         bool original = XnbReader.LoadOnMainThread<ReLogic.Graphics.DynamicSpriteFont>.Value;
+        bool effects = XnbReader.LoadOnMainThread<Microsoft.Xna.Framework.Graphics.Effect>.Value;
         try {
+            XnbReader.LoadOnMainThread<Microsoft.Xna.Framework.Graphics.Effect>.Value = false;
+            if (Accepts(".xnb", "Shader")) throw new Exception("Allowed worker effect creation");
+            XnbReader.LoadOnMainThread<Microsoft.Xna.Framework.Graphics.Effect>.Value = true;
+            if (!Accepts(".xnb", "Shader")) throw new Exception("Skipped a main-thread effect");
             XnbReader.LoadOnMainThread<ReLogic.Graphics.DynamicSpriteFont>.Value = false;
             if (Accepts(".xnb", "DynamicFont")) throw new Exception("Allowed worker font creation");
             XnbReader.LoadOnMainThread<ReLogic.Graphics.DynamicSpriteFont>.Value = true;
             if (!Accepts(".xnb", "DynamicFont")) throw new Exception("Skipped a supported main-thread font");
         }
-        finally { XnbReader.LoadOnMainThread<ReLogic.Graphics.DynamicSpriteFont>.Value = original; }
+        finally {
+            XnbReader.LoadOnMainThread<ReLogic.Graphics.DynamicSpriteFont>.Value = original;
+            XnbReader.LoadOnMainThread<Microsoft.Xna.Framework.Graphics.Effect>.Value = effects;
+        }
     }
 
     static void CheckStartupWork()
@@ -1537,11 +2363,233 @@ static class Check
             throw new Exception("Incorrect standby reuse");
         args[2] = "other";
         if (host == Standby.HostKey(args)) throw new Exception("Profiles shared a standby host");
+        var stamp = typeof(Standby).GetMethod("Stamp", BindingFlags.Static | BindingFlags.NonPublic).CreateDelegate<Func<string[], byte[]>>();
+        var dir = Directory.CreateTempSubdirectory("StandbyCheck");
+        try {
+            string file = Path.Combine(dir.FullName, "enabled.json");
+            File.WriteAllText(file, "[1]");
+            var inputs = new[] { dir.FullName };
+            var baseline = stamp(inputs);
+            var timestamp = File.GetLastWriteTimeUtc(file);
+            if (!baseline.SequenceEqual(stamp(inputs))) throw new Exception("Unchanged settings invalidated standby");
+            File.WriteAllText(file, "[2]");
+            File.SetLastWriteTimeUtc(file, timestamp);
+            if (baseline.SequenceEqual(stamp(inputs))) throw new Exception("Changed profile resumed from standby");
+            baseline = stamp(inputs);
+            File.WriteAllBytes(Path.Combine(dir.FullName, "new.tmod"), new byte[10]);
+            if (baseline.SequenceEqual(stamp(inputs))) throw new Exception("New archive did not invalidate standby");
+        }
+        finally { dir.Delete(true); }
         var mod = new TestMod();
         if (mod.ModIcon != null || mod.SmallModIcon != null) throw new Exception("Unloaded mod requested graphics before autoload");
         var recipes = Loading.RecipeIndex(new List<int>[] { null, new() { 7, 2 }, new(), new() { 19 } });
         if (recipes[0].Length != 0 || recipes[2].Length != 0 || recipes[3].Single() != 19 || !recipes[1].SequenceEqual(new[] { 7, 2 }))
             throw new Exception("Crafting recipe order or empty groups changed");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int ProbeTarget() => 17;
+
+    sealed class Probe
+    {
+        public int Calls, Match = 19;
+        public bool Changed;
+        public void Apply(ILContext il)
+        {
+            Calls++;
+            if (!il.Instrs[0].MatchLdcI4(Match)) return;
+            il.Instrs[0].OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4;
+            il.Instrs[0].Operand = 23;
+            Changed = true;
+        }
+    }
+
+    sealed class PositiveProbe
+    {
+        public static Delegate[] Target(Delegate value) => value.GetInvocationList();
+        public static Delegate[] Cached(Delegate value) => new[] { value };
+        public static Delegate[] Alternate(Delegate value) => value.GetInvocationList();
+        public static TextureAsset Draw() => ModContent.Request<Microsoft.Xna.Framework.Graphics.Texture2D>("first") ??
+            ModContent.Request<Microsoft.Xna.Framework.Graphics.Texture2D>("second");
+        public static string Requests;
+        public static TextureAsset Texture(string path, AssetRequestMode mode) { Requests += path; return null; }
+        public static bool Request(Mono.Cecil.Cil.Instruction op) => op.Operand is Mono.Cecil.GenericInstanceMethod { Name: "Request" };
+
+        public int Calls, Replaced;
+        public bool Changed;
+        public MethodInfo Helper;
+        public void Patch(ILContext il)
+        {
+            Calls++;
+            foreach (var op in il.Instrs) {
+                if (!op.MatchCallvirt(typeof(Delegate), nameof(Delegate.GetInvocationList))) continue;
+                op.OpCode = Mono.Cecil.Cil.OpCodes.Call;
+                op.Operand = il.Import(Helper);
+                Changed = true;
+            }
+        }
+        public void Textures(ILContext il)
+        {
+            Calls++;
+            var cursor = new ILCursor(il);
+            while (cursor.TryGotoNext(MoveType.Before, Request)) {
+                cursor.Remove().EmitDelegate<Func<string, AssetRequestMode, TextureAsset>>(Texture);
+                Replaced++;
+            }
+        }
+    }
+
+    private static bool testHidden;
+    private static bool TryRunFastGoreUpdate(Terraria.Gore value) => value == null;
+    private static bool OtherGoreUpdate(Terraria.Gore value) => value != null;
+
+    static void CheckTempestRegistration()
+    {
+        const BindingFlags hidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var binding = typeof(TempestRegistration);
+        var compiler = binding.Assembly.GetType("MixedCompiler", true);
+        var lower = compiler.GetMethod("Compile", hidden)
+            .CreateDelegate<Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo>>();
+        var native = typeof(Terraria.Gore).GetNestedType("<Flashpoint>", BindingFlags.NonPublic).GetMethod("Tempest_Update", hidden);
+        var prepare = compiler.GetMethod("Prepare", hidden).CreateDelegate<Action<MethodInfo>>();
+        var target = typeof(Terraria.Gore).GetMethod("Update", hidden | BindingFlags.Instance | BindingFlags.Public);
+        using var body = new MonoMod.Utils.DynamicMethodDefinition(target);
+        using var edits = new ILContext(body.Definition);
+        edits.Invoke(il => {
+            var cursor = new ILCursor(il);
+            var start = cursor.DefineLabel();
+            cursor.EmitLdarg0();
+            cursor.EmitDelegate<Func<Terraria.Gore, bool>>(TryRunFastGoreUpdate);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Brfalse, start).EmitRet();
+            cursor.MarkLabel(start);
+        });
+        var calls = (IDictionary)binding.GetField("Calls", hidden).GetValue(null);
+        try {
+            var bridge = binding.GetMethod(nameof(TryRunFastGoreUpdate));
+            calls.Add(bridge, typeof(Check).GetMethod(nameof(TryRunFastGoreUpdate), hidden));
+            binding.GetMethod("BindHidden", hidden).Invoke(null, new object[] { typeof(Check).GetField(nameof(testHidden), hidden) });
+            testHidden = true;
+            if (TempestRegistration.HideUnderworld() != testHidden) throw new Exception("Missing live underworld state");
+            testHidden = false;
+            if (TempestRegistration.HideUnderworld()) throw new Exception("Underworld state was frozen");
+            prepare(native);
+            long start = Stopwatch.GetTimestamp();
+            if (lower(body, null) == null) throw new Exception("Gore live emission unavailable");
+            double normal = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            start = Stopwatch.GetTimestamp();
+            if (lower(body, native) != native) throw new Exception("Tempest prefix did not select the image body");
+            double linked = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            edits.Instrs[1].Operand = edits.Import(typeof(Check).GetMethod(nameof(OtherGoreUpdate), hidden));
+            if (lower(body, native) == native) throw new Exception("Different culling predicate reached the native variant");
+            Console.WriteLine($"Tempest Gore.Update emission {normal:F2} ms vs verified native binding {linked:F2} ms");
+        }
+        finally {
+            calls.Clear();
+            compiler.GetMethod("Clear", hidden).Invoke(null, null);
+        }
+    }
+
+    static void CheckTempest()
+    {
+        const BindingFlags hidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var plan = typeof(HookPlan).Assembly.GetType("TempestPlan", true);
+        var current = plan.GetField("current", hidden);
+        var stop = plan.GetMethod("Stop", hidden).CreateDelegate<Action>();
+        var prepare = plan.GetMethod("Prepare", BindingFlags.Instance | BindingFlags.NonPublic);
+        var target = typeof(Check).GetMethod(nameof(ProbeTarget), hidden);
+        void Prime() {
+            var session = Activator.CreateInstance(plan, true);
+            prepare.Invoke(session, new object[] { target, typeof(Probe).GetMethod(nameof(Probe.Apply)), typeof(Probe).GetField(nameof(Probe.Changed)), null, null });
+            current.SetValue(null, session);
+        }
+        void Foreign(ILContext il) {
+            il.Instrs[0].OpCode = Mono.Cecil.Cil.OpCodes.Ldc_I4;
+            il.Instrs[0].Operand = 19;
+        }
+        long Trial(bool primed, int mode = 0) {
+            var probe = new Probe { Match = mode == 3 ? 17 : 19 };
+            if (primed) Prime();
+            try {
+                long start = Stopwatch.GetTimestamp();
+                using var original = HookPreparation.Clone(target);
+                var generated = HookPreparation.Generate(original);
+                using var copy = HookPlan.Editable(original, null);
+                using var il = new ILContext(copy.Definition);
+                if (mode == 1) HookPlan.Invoke(il, Foreign);
+                HookPlan.Invoke(il, probe.Apply);
+                if (mode == 2) HookPlan.Invoke(il, Foreign);
+                var applied = HookPlan.GenerateApplied(copy, mode is 1 or 2 ? 2 : 1, target);
+                MonoMod.Core.Platforms.PlatformTriple.Current.Compile(applied);
+                long ticks = Stopwatch.GetTimestamp() - start;
+                if ((applied == generated) != (primed && mode == 0) || probe.Calls != 1 ||
+                    applied.CreateDelegate<Func<int>>()() != (mode == 0 ? 17 : mode == 2 ? 19 : 23))
+                    throw new Exception($"Incorrect Tempest probe result or reuse, mode {mode}");
+                return ticks;
+            }
+            finally { if (primed) stop(); }
+        }
+        Trial(false);
+        for (int mode = 0; mode < 4; mode++) Trial(true, mode);
+        long normal = 0, prepared = 0;
+        for (int i = 0; i < 8; i++) { normal += Trial(false); prepared += Trial(true); }
+        double ms = 1000.0 / Stopwatch.Frequency;
+        Console.WriteLine($"Tempest negative probes (8 clone/edit/compile, excludes worker): normal {normal * ms:F2} ms, prepared {prepared * ms:F2} ms");
+        var linked = plan.GetField("linked", BindingFlags.Instance | BindingFlags.NonPublic);
+        long Positive(bool primed, bool particles, bool alternate = false) {
+            var type = typeof(PositiveProbe);
+            var method = type.GetMethod(particles ? nameof(PositiveProbe.Draw) : nameof(PositiveProbe.Target));
+            var session = Activator.CreateInstance(plan, true);
+            var probe = new PositiveProbe { Helper = type.GetMethod(alternate ? nameof(PositiveProbe.Alternate) : nameof(PositiveProbe.Cached)) };
+            ILContext.Manipulator edit = particles ? probe.Textures : probe.Patch;
+            if (primed) {
+                prepare.Invoke(session, new object[] { method, edit.Method,
+                    type.GetField(particles ? nameof(PositiveProbe.Replaced) : nameof(PositiveProbe.Changed)),
+                    particles ? type.GetMethod(nameof(PositiveProbe.Request)) : null,
+                    type.GetMethod(particles ? nameof(PositiveProbe.Texture) : nameof(PositiveProbe.Cached)) });
+                current.SetValue(null, session);
+            }
+            try {
+                long start = Stopwatch.GetTimestamp();
+                using var original = HookPreparation.Clone(method);
+                HookPreparation.Generate(original);
+                using var copy = HookPlan.Editable(original, null);
+                using var il = new ILContext(copy.Definition);
+                HookPlan.Invoke(il, edit);
+                var applied = HookPlan.GenerateApplied(copy, 1, method);
+                MonoMod.Core.Platforms.PlatformTriple.Current.Compile(applied);
+                long ticks = Stopwatch.GetTimestamp() - start;
+                if (probe.Calls != 1 || (int)linked.GetValue(session) != (primed && !alternate ? 1 : 0))
+                    throw new Exception("Incorrect Tempest positive callback count or link selection");
+                if (particles) {
+                    PositiveProbe.Requests = "";
+                    applied.CreateDelegate<Func<TextureAsset>>()();
+                    if (probe.Replaced != 2 || PositiveProbe.Requests != "firstsecond") throw new Exception("Changed texture request order");
+                } else {
+                    Action value = () => { };
+                    var calls = applied.CreateDelegate<Func<Delegate, Delegate[]>>()(value + value);
+                    if (!probe.Changed || calls.Length != (alternate ? 2 : 1)) throw new Exception("Wrong invocation-list helper");
+                }
+                return ticks;
+            }
+            finally { if (primed) stop(); }
+        }
+        Positive(true, false, true);
+        Positive(true, true);
+        normal = prepared = 0;
+        for (int i = 0; i < 8; i++) { normal += Positive(false, i % 2 == 0); prepared += Positive(true, i % 2 == 0); }
+        Console.WriteLine($"Tempest positive probes (8 clone/edit/compile, excludes worker): normal {normal * ms:F2} ms, prepared {prepared * ms:F2} ms");
+        Prime();
+        try {
+            var probe = new Probe();
+            using var hook = new ILHook(target, probe.Apply);
+            if (probe.Calls != 1 || !hook.IsApplied || ProbeTarget() != 17) throw new Exception("Lost negative probe registration");
+            using var next = new ILHook(target, Foreign);
+            if (ProbeTarget() != 19 || probe.Calls != 2) throw new Exception("Later edit lost the live probe");
+            next.Undo();
+            hook.Undo();
+            if (ProbeTarget() != 17 || hook.IsApplied) throw new Exception("Probe undo failed");
+        }
+        finally { stop(); }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1565,11 +2613,210 @@ static class Check
         finally { mixedFinally++; }
     }
 
+    static void CheckCalamityRegistration(Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo> lower)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var matches = typeof(NativeCells).Assembly.GetType("MixedCompiler").GetMethod("Matches", hidden)
+            .CreateDelegate<Func<Mono.Cecil.MethodDefinition, MethodInfo, int[], bool>>();
+        double linked = 0, emitted = 0;
+        bool visible = true;
+        short[] added = { 4, 7, 9 };
+        void Compare(Type owner, string name, Action<ILCursor> edit, Action<int, int> check)
+        {
+            var target = owner.GetMethod(name, hidden | BindingFlags.Public | BindingFlags.Instance);
+            var variant = owner.GetNestedType("<Flashpoint>", BindingFlags.NonPublic).GetMethod("Cell_" + name, hidden);
+            using var copy = new MonoMod.Utils.DynamicMethodDefinition(target);
+            using var context = new ILContext(copy.Definition);
+            context.Invoke(il => edit(new ILCursor(il)));
+            var pair = new int[2];
+            if (!matches(copy.Definition, variant, pair)) throw new Exception("Calamity cell mismatch: " + name);
+            check(pair[0], pair[1]);
+            if (name is "ApplyEquipFunctional" or "HitWireSingle") {
+                long start = Stopwatch.GetTimestamp();
+                if (lower(copy, variant)?.Name != variant.Name) throw new Exception("Missed verified cell: " + name);
+                linked += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                start = Stopwatch.GetTimestamp();
+                if (lower(copy, null) == null) throw new Exception("Failed live comparison: " + name);
+                emitted += Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            }
+            // A later hook can change the same call site without changing the body length.
+            var call = context.Instrs.First(i => i.Operand is Mono.Cecil.MethodReference m && m.Name == "GetValueTUnsafe");
+            call.OpCode = CIL.Callvirt;
+            if (matches(copy.Definition, variant, pair)) throw new Exception("Replaced changed Calamity hook: " + name);
+        }
+        Compare(typeof(Terraria.Player), "ApplyEquipFunctional", c => {
+            c.GotoNext(i => i.MatchStfld<Terraria.Player>("scope"));
+            c.Emit(CIL.Pop).Emit(CIL.Ldarg_2);
+            c.EmitDelegate<Func<bool, bool>>(hidden => visible && !hidden);
+        }, (id, hash) => {
+            if (!NativeCells.Scope(false, id, hash) || NativeCells.Scope(true, id, hash)) throw new Exception("Lost scope input");
+            visible = false;
+            if (NativeCells.Scope(false, id, hash)) throw new Exception("Captured stale scope visibility");
+        });
+        Compare(typeof(Terraria.Wiring), "HitWireSingle", c => {
+            for (int n = 0; n < 2; n++) c.GotoNext(i => i.MatchCall(typeof(Terraria.Utils), "SelectRandom"));
+            c.EmitDelegate<Func<short[], short[]>>(arr => visible ? arr : added);
+        }, (id, hash) => {
+            var source = new short[] { 4, 7 };
+            if (NativeCells.Statue(source, id, hash) != added) throw new Exception("Lost statue override");
+            visible = true;
+            if (NativeCells.Statue(source, id, hash) != source) throw new Exception("Lost statue choices");
+        });
+        foreach (bool projectile in new[] { false, true }) {
+            Compare(projectile ? typeof(Terraria.Projectile) : typeof(Terraria.Player),
+                projectile ? "EmitEnchantmentVisualsAt" : "ItemCheck_EmitUseVisuals", c => {
+                    c.GotoNext(MoveType.After, i => i.MatchLdfld<Terraria.Player>("magmaStone"));
+                    c.Emit(projectile ? CIL.Ldloc_0 : CIL.Ldarg_0);
+                    c.EmitDelegate<Func<Terraria.Player, bool>>(player => visible && player == null);
+                    c.Emit(CIL.And);
+                }, (id, hash) => { if (!NativeCells.Magma(null, id, hash)) throw new Exception("Lost magma visibility"); });
+        }
+        foreach (bool tree in new[] { false, true }) {
+            Compare(typeof(Terraria.WorldGen), tree ? "GrowLivingTree" : "DungeonHalls", c => {
+                if (tree) c.Emit(CIL.Ldarg_0);
+                else c.GotoNext(MoveType.After, i => i.MatchLdarg0());
+                c.EmitDelegate<Func<int, int>>(x => tree ? x + 2 : x - 3);
+                if (tree) c.Emit(CIL.Starg, 0);
+            }, (id, hash) => {
+                if (NativeCells.WorldX(20, id, hash) != (tree ? 22 : 17)) throw new Exception("Wrong world coordinate cell");
+            });
+        }
+        Compare(typeof(Terraria.Player), "DashMovement", c => {
+            c.GotoNext(MoveType.After, i => i.MatchLdfld<Terraria.Player>("dash"));
+            c.Emit(CIL.Ldarg_0);
+            c.EmitDelegate<Func<Terraria.Player, int>>(player => visible ? 3 : 0);
+            c.Emit(CIL.Or);
+            c.GotoNext(i => i.MatchLdcR4(150f));
+            c.Next.Operand = 400f;
+            c.GotoNext(i => i.MatchLdcI4(4));
+            c.Remove().Emit(CIL.Ldc_I4, 12);
+            for (int n = 0; n < 4; n++) {
+                c.GotoNext(i => i.MatchStloc(22));
+                c.Prev.Operand = 30; // Calamity boxes Int32 even for ldc.i4.s.
+            }
+        }, (id, hash) => { if (NativeCells.Dash(null, id, hash) != 3) throw new Exception("Wrong dash cell"); });
+        Console.WriteLine($"Calamity equipment + statue native binding {linked:F2} ms vs live emission {emitted:F2} ms");
+    }
+
+    static void CheckLinkedCells(Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo> lower)
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var target = typeof(Terraria.Projectile).GetMethod("AI_001", flags | BindingFlags.Instance | BindingFlags.Public);
+        var native = target.DeclaringType.GetNestedType("<Flashpoint>", BindingFlags.NonPublic).GetMethod("Cell_AI_001", flags);
+        typeof(NativeCells).GetMethod("Prepare", flags).Invoke(null, null);
+        CheckCalamityRegistration(lower);
+        using var copy = new MonoMod.Utils.DynamicMethodDefinition(target);
+        using var edits = new ILContext(copy.Definition);
+        bool enabled = true;
+        edits.Invoke(il => {
+            var c = new ILCursor(il);
+            c.Goto(il.Instrs.Single(op => op.Offset == 42489), MoveType.After);
+            c.EmitDelegate<Func<bool>>(() => enabled);
+            c.Emit(Mono.Cecil.Cil.OpCodes.And);
+        });
+        var pair = new int[2];
+        var match = typeof(NativeCells).Assembly.GetType("MixedCompiler").GetMethod("Matches", flags)
+            .CreateDelegate<Func<Mono.Cecil.MethodDefinition, MethodInfo, int[], bool>>();
+        if (!match(copy.Definition, native, pair) || !NativeCells.Homing(pair[0], pair[1])) throw new Exception("Missing live closure");
+        enabled = false;
+        if (NativeCells.Homing(pair[0], pair[1])) throw new Exception("Captured a stale closure value");
+        using var closure = new MonoMod.Utils.DynamicMethodDefinition("tag", typeof(int), new[] { typeof(int), typeof(bool) });
+        using var tag = new ILContext(closure.Definition);
+        tag.Invoke(il => {
+            var c = new ILCursor(il);
+            c.EmitLdarg0().EmitLdarg1();
+            c.EmitDelegate<Func<int, bool, int>>((x, flag) => enabled == flag ? x - 1 : x + 1);
+            c.EmitRet();
+        });
+        if (!tag.Instrs[2].MatchLdcI4(out int id) || !tag.Instrs[3].MatchLdcI4(out int hash) ||
+            NativeCells.Tag(10, true, id, hash) != 11) throw new Exception("Live typed handler was not invoked");
+        enabled = true;
+        if (NativeCells.Tag(10, true, id, hash) != 9) throw new Exception("Linked typed handler did not observe closure change");
+        var start = Stopwatch.GetTimestamp();
+        var linked = lower(copy, native);
+        double linkedMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        if (linked?.Name != native.Name) throw new Exception("Eligible projectile state fell back");
+        var end = copy.Definition.Body.Instructions.Single(i => i.OpCode == Mono.Cecil.Cil.OpCodes.And && i.Previous?.Operand is Mono.Cecil.MethodReference method && method.Name == "Invoke" && i.Previous.Previous.Operand is Mono.Cecil.MethodReference getter && getter.Name == "GetValueTUnsafe");
+        end.OpCode = Mono.Cecil.Cil.OpCodes.Or;
+        if (match(copy.Definition, native, pair)) throw new Exception("Changed boolean operation reached linked code");
+        end.OpCode = Mono.Cecil.Cil.OpCodes.And;
+        start = Stopwatch.GetTimestamp();
+        if (lower(copy, null) == null) throw new Exception("Generic comparison emission failed");
+        Console.WriteLine($"Projectile AI native binding {linkedMs:F2} ms vs live emission {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F2} ms");
+        typeof(NativeCells).Assembly.GetType("MixedCompiler").GetMethod("Clear", flags).Invoke(null, null);
+    }
+    static void CheckNativeStates(Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo> lower)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var target = typeof(Terraria.Player).GetMethod("UpdateBuffs", hidden | BindingFlags.Instance | BindingFlags.Public);
+        var native = typeof(Terraria.Player).GetNestedType("<Flashpoint>", BindingFlags.NonPublic).GetMethod("Calamity_UpdateBuffs", hidden);
+        using var source = new MonoMod.Utils.DynamicMethodDefinition(target);
+        using var copy = new MonoMod.Utils.DynamicMethodDefinition(source);
+        using var context = new ILContext(copy.Definition);
+        Mono.Cecil.Cil.Instruction speed = null;
+        context.Invoke(il => {
+            var c = new ILCursor(il);
+            c.GotoNext(MoveType.After, i => i.MatchLdcI4(98));
+            c.GotoNext(i => i.MatchLdcR4(0.1f));
+            c.GotoNext(i => i.MatchLdcR4(0.1f));
+            c.Remove().Emit(Mono.Cecil.Cil.OpCodes.Ldc_R4, 0.05f);
+            speed = c.Prev;
+            c.GotoNext(MoveType.After, i => i.MatchLdcI4(173));
+            c.GotoNext(i => i.MatchLdfld<Terraria.Player>("lifeRegen"));
+            c.GotoNext(i => i.MatchLdcI4(6));
+            c.Remove().Emit(Mono.Cecil.Cil.OpCodes.Ldc_I4, 4);
+            c.GotoNext(MoveType.After, i => i.MatchLdcI4(179));
+            c.GotoNext(MoveType.AfterLabel, i => i.MatchLdcR4(0.15f));
+            c.Next.Operand = 0.075f;
+            c.GotoNext(i => i.MatchLdcR4(0.01f));
+            c.Remove().Emit(Mono.Cecil.Cil.OpCodes.Ldc_R4, 0f);
+        });
+        long start = Stopwatch.GetTimestamp();
+        var compiler = typeof(Registrar).Assembly.GetType("MixedCompiler");
+        typeof(Registrar).Assembly.GetType("CalamityPlan").GetMethod("PrepareEngineStates", hidden).Invoke(null, null);
+        double preparation = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        start = Stopwatch.GetTimestamp();
+        if (lower(copy, native) != native) throw new Exception("Missed native buff chain state");
+        double verified = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        var regen = typeof(Terraria.Player).GetMethod("UpdateLifeRegen", hidden | BindingFlags.Instance | BindingFlags.Public);
+        var regenBody = regen.DeclaringType.GetNestedType("<Flashpoint>", BindingFlags.NonPublic).GetMethod("Calamity_UpdateLifeRegen", hidden);
+        using (var live = new MonoMod.Utils.DynamicMethodDefinition(regen)) {
+            using var changes = new ILContext(live.Definition);
+            changes.Invoke(il => {
+                var c = new ILCursor(il);
+                c.GotoNext(MoveType.After, i => i.MatchLdfld<Terraria.Player>("nebulaLevelLife"));
+                c.Emit(CIL.Pop).Emit(CIL.Ldc_I4_0);
+                c.GotoNext(MoveType.After, i => i.MatchLdfld<Terraria.Player>("wellFed"));
+                c.Emit(CIL.Ldc_I4_1).Emit(CIL.Or);
+            });
+            if (lower(live, regenBody) != regenBody) throw new Exception("Missed Calamity regen changes");
+        }
+        speed.Operand = 0.06f;
+        start = Stopwatch.GetTimestamp();
+        var fallback = lower(copy, native);
+        if (fallback == null || fallback == native) throw new Exception("Live buff balance was replaced by a stale native state");
+        double emitted = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        speed.Operand = 0.05f;
+        var matches = typeof(Registrar).Assembly.GetType("MixedCompiler").GetMethod("Matches", hidden)
+            .CreateDelegate<Func<Mono.Cecil.MethodDefinition, MethodInfo, int[], bool>>();
+        var table = context.Instrs.Select(i => i.Operand).OfType<Mono.Cecil.Cil.Instruction[]>().First();
+        var saved = table[0];
+        table[0] = table.First(i => i != saved);
+        if (matches(copy.Definition, native, null)) throw new Exception("Redirected switch selected native state");
+        table[0] = saved;
+        if (!matches(copy.Definition, native, null)) throw new Exception("Undo lost native state");
+        compiler.GetMethod("Clear", hidden).Invoke(null, null);
+        Console.WriteLine($"Native states preparation {preparation:F3} ms, UpdateBuffs verification {verified:F3} ms, changed chain emission {emitted:F3} ms");
+    }
+
     static void CheckMixedCompiler()
     {
         const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
-        var compile = typeof(Registrar).Assembly.GetType("MixedCompiler").GetMethod("Compile", hidden)
-            .CreateDelegate<Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo>>();
+        var lower = typeof(Registrar).Assembly.GetType("MixedCompiler").GetMethod("Compile", hidden)
+            .CreateDelegate<Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo>>();
+        MethodInfo compile(MonoMod.Utils.DynamicMethodDefinition definition) => lower(definition, null);
+        CheckNativeStates(lower);
+        CheckLinkedCells(lower);
         using var source = new MonoMod.Utils.DynamicMethodDefinition(typeof(Check).GetMethod(nameof(MixedSample), hidden));
         using var body = new MonoMod.Utils.DynamicMethodDefinition(source);
         using var first = new ILContext(body.Definition);
@@ -1581,6 +2828,19 @@ static class Check
             cursor.EmitDelegate<Func<int, int>>(n => { calls++; return n + bias; });
             cursor.Emit(Mono.Cecil.Cil.OpCodes.Starg, context.Method.Parameters[0]);
         });
+        bias = 2;
+        int finallyBefore = mixedFinally;
+        long singleStart = Stopwatch.GetTimestamp();
+        var single = (compile(body) ?? throw new Exception("Single edit fell back")).CreateDelegate<Func<int, int>>();
+        int singleValue = single(0);
+        double singleTime = Stopwatch.GetElapsedTime(singleStart).TotalMilliseconds;
+        singleStart = Stopwatch.GetTimestamp();
+        var stockOne = body.Generate().CreateDelegate<Func<int, int>>();
+        int stockValue = stockOne(0);
+        double stockTime = Stopwatch.GetElapsedTime(singleStart).TotalMilliseconds;
+        if (singleValue != -6 || stockValue != -6 || calls != 2 || mixedFinally != finallyBefore + 2)
+            throw new Exception("Single edit lost a live capture, catch or finally");
+        Console.WriteLine($"Single IL emission + first call {singleTime:F3} ms vs stock {stockTime:F3} ms");
         using var tail = new MonoMod.Utils.DynamicMethodDefinition("Scale", typeof(int), new[] { typeof(int) });
         var il = tail.GetILProcessor();
         il.Emit(Mono.Cecil.Cil.OpCodes.Ldarg_0);
@@ -1659,6 +2919,23 @@ static class Check
         const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
         var remaining = typeof(WorldEntry).GetField("remaining", hidden);
         var valid = typeof(WorldEntry).GetMethod("Valid", hidden).CreateDelegate<Func<int, bool>>();
+        var pending = typeof(WorldEntry).GetField("pending", hidden);
+        var textureType = typeof(Asset<Microsoft.Xna.Framework.Graphics.Texture2D>);
+        var held = (Asset<Microsoft.Xna.Framework.Graphics.Texture2D>)Activator.CreateInstance(textureType,
+            BindingFlags.Instance | BindingFlags.NonPublic, null, new object[] { "recolor" }, null);
+        int waits = 0;
+        textureType.GetProperty("Wait").SetValue(held, (Action)(() => waits++));
+        try {
+            pending.SetValue(null, new[] { held });
+            WorldEntry.RequireGraphics();
+            WorldEntry.RequireGraphics();
+            if (waits != 1 || pending.GetValue(null) != null) throw new Exception("Entry did not drain pending recolors exactly once");
+            pending.SetValue(null, new[] { held });
+            typeof(WorldEntry).GetMethod("ResetGraphics", hidden).Invoke(null, null);
+            WorldEntry.RequireGraphics();
+            if (waits != 1) throw new Exception("A new load retained old entry work");
+        }
+        finally { pending.SetValue(null, null); }
         if (!valid(0) || !valid((2 << 16) | (Terraria.ID.NPCID.Count - 1)) || valid(-1) ||
             valid((2 << 16) + Terraria.ID.NPCID.Count) || valid(6 << 16)) throw new Exception("Invalid entry texture selection");
         var menu = Terraria.Main.gameMenu;
@@ -1877,6 +3154,30 @@ static class Check
         Console.WriteLine("Verified combined IL generation, notifications, independent undo and rollback");
     }
 
+    private delegate void LearnTargets(ReadOnlySpan<byte> hints);
+    private static void CheckApprovedHooks(HookPreparation plan)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Instance;
+        var method = typeof(Check).GetMethod(nameof(BatchTarget), BindingFlags.Static | BindingFlags.NonPublic);
+        var learn = typeof(HookPreparation).GetMethod("ReadTargets", hidden).CreateDelegate<LearnTargets>(plan);
+        Span<byte> row = stackalloc byte[20];
+        method.Module.ModuleVersionId.TryWriteBytes(row);
+        BitConverter.TryWriteBytes(row[16..], method.MetadataToken);
+        learn(row[..19]);
+        if ((bool)typeof(HookPreparation).GetProperty("HasRequests", hidden).GetValue(plan))
+            throw new Exception("Accepted partial mod method token");
+        learn(row);
+        int calls = 0;
+        FastLoad.Prepare(new[] { method }, selected => { if (selected == method) calls++; }, default).GetAwaiter().GetResult();
+        using var prepared = HookPreparation.Clone(method);
+        if (calls != 1 || HookPreparation.Generate(prepared).CreateDelegate<Func<int>>()() != BatchTarget() ||
+            (int)typeof(HookPreparation).GetField("modHits", hidden).GetValue(plan) != 1)
+            throw new Exception("Approved original method was not handed off correctly");
+        prepared.Definition.Body.Instructions.Clear();
+        using var second = HookPreparation.Clone(method);
+        if (second.Definition.Body.Instructions.Count == 0) throw new Exception("Mutable mod hook body shared");
+    }
+
     static void CheckHookPreparation()
     {
         // Seed a private plan to deterministically exercise a cold-to-warm handoff.
@@ -1915,11 +3216,22 @@ static class Check
         using var another = HookPreparation.Editable(next);
         if (cache.Hooks.EditHits != 2 || another.Definition.Body.Instructions.Count == 0)
             throw new Exception("Repeated rebuilds did not get independent prepared bodies");
+        CheckApprovedHooks(cache.Hooks);
         using (var ordinary = new Hook(typeof(Check).GetMethod(nameof(BatchTarget), BindingFlags.NonPublic | BindingFlags.Static), (Func<int>)(() => 17))) {
             if (BatchTarget() != 17 || cache.Hooks.Installed != 1 || cache.Hooks.ChainUpdates != 1 || cache.Hooks.Rebuilds != 0 || cache.Hooks.Originals != 0)
                 throw new Exception("Ordinary detour timing lost or counted an IL rebuild");
         }
         PackChecks.CheckTrampolines();
+        // The first detours run before fixed-pack validation, in the same process.
+        int beforeValidation = NativeLink.Bindings;
+        var active = typeof(FixedPack).GetField("active", BindingFlags.NonPublic | BindingFlags.Static);
+        var previous = active.GetValue(null);
+        active.SetValue(null, RuntimeHelpers.GetUninitializedObject(active.FieldType));
+        try {
+            PackChecks.CheckNativeLinks();
+            if (NativeLink.Bindings == beforeValidation) throw new Exception("Early detour disabled all later links");
+        }
+        finally { active.SetValue(null, previous); }
         StartupCache.Reset();
     }
 
@@ -2101,18 +3413,77 @@ static class Check
         context.Unload();
     }
 
+    static void CheckLinkedDefaults(Type programs)
+    {
+        const BindingFlags hidden = BindingFlags.Static | BindingFlags.NonPublic;
+        var init = typeof(ModType).GetMethod("InitTemplateInstance", BindingFlags.Instance | BindingFlags.NonPublic);
+        var item = new SamplePlaceable();
+        var content = new LinkedProjectile();
+        init.Invoke(item, null);
+        init.Invoke(content, null);
+        ContentInstance.Register(item);
+        var entity = content.Projectile;
+        var statics = programs.GetMethod("Apply" + typeof(LinkedProjectile).GetMethod(nameof(content.SetStaticDefaults)).MetadataToken)
+            .CreateDelegate<Action<ModType>>();
+        typeof(PackPrograms).GetMethod("BindPrograms", hidden).Invoke(null, new object[] {
+            typeof(LinkedProjectile).Assembly, programs, new HashSet<Type> { typeof(LinkedProjectile) }, true, PackChecks.ReadIndex(programs.Assembly) });
+        typeof(ContentDatabase).GetField("active", hidden).SetValue(null, true);
+        try {
+            foreach (int id in new[] { 37, 72 }) {
+                item.Item.type = id;
+                entity.type = id % 2;
+                LiveDamage.Instance = new LiveDamage();
+                content.SetDefaults();
+                var expected = (entity.DamageType, entity.width, entity.height);
+                entity.DamageType = new LiveDamage();
+                entity.width = entity.height = -1;
+                if (!ContentDatabase.Restore(content, entity) || expected != (entity.DamageType, entity.width, entity.height) || entity.width != id)
+                    throw new Exception("Live damage instance or content ID changed");
+                LinkedProjectile.Tables = new List<int>[2];
+                content.SetStaticDefaults();
+                var row = LinkedProjectile.Tables[entity.type];
+                LinkedProjectile.Tables = new List<int>[2];
+                statics(content);
+                if (!row.SequenceEqual(LinkedProjectile.Tables[entity.type]) || LinkedProjectile.Tables[1 - entity.type] != null)
+                    throw new Exception("Static list or current Type was captured");
+            }
+            const int iterations = 10000;
+            double Time(Action apply) {
+                apply();
+                long start = Stopwatch.GetTimestamp();
+                for (int i = 0; i < iterations; i++) apply();
+                return Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+            }
+            double stock = Time(content.SetDefaults);
+            double dispatch = Time(() => ContentDatabase.Restore(content, entity));
+            Console.WriteLine($"Linked projectile defaults ({iterations} warm calls): stock {stock:F2} ms, guarded {dispatch:F2} ms");
+            int calls = 0;
+            using var hook = new ILHook(typeof(LinkedProjectile).GetMethod(nameof(content.SetDefaults)),
+                context => new ILCursor(context).EmitDelegate<Action>(() => calls++));
+            if (ContentDatabase.Restore(content, entity)) throw new Exception("Linked defaults bypassed hook");
+            typeof(LinkedProjectile).GetMethod(nameof(content.SetDefaults)).CreateDelegate<Action>(content)();
+            if (calls != 1) throw new Exception("Linked defaults hook did not run exactly once");
+        }
+        finally {
+            LiveDamage.Instance = null;
+            LinkedProjectile.Tables = null;
+            ContentDatabase.Finish();
+        }
+    }
+
     static void CheckOrderedPrograms()
     {
         const BindingFlags hidden = BindingFlags.Static | BindingFlags.NonPublic;
         var assembly = typeof(OrderedProjectile).Assembly;
         var programs = AssemblyLoadContext.Default.LoadFromAssemblyPath(assembly.Location + ".programs").GetType("Flashpoint.Constructors", true);
+        CheckLinkedDefaults(programs);
         var content = new OrderedProjectile();
         typeof(ModType).GetMethod("InitTemplateInstance", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(content, null);
         var apply = programs.GetMethod("Apply" + typeof(OrderedProjectile).GetMethod(nameof(content.SetStaticDefaults)).MetadataToken)
             .CreateDelegate<Action<ModType>>();
         var entity = content.Projectile;
         try {
-            typeof(PackPrograms).GetMethod("BindPrograms", hidden).Invoke(null, new object[] { assembly, programs, new HashSet<Type> { typeof(OrderedProjectile) }, true });
+            typeof(PackPrograms).GetMethod("BindPrograms", hidden).Invoke(null, new object[] { assembly, programs, new HashSet<Type> { typeof(OrderedProjectile) }, true, PackChecks.ReadIndex(programs.Assembly) });
             typeof(ContentDatabase).GetField("active", hidden).SetValue(null, true);
             foreach (int seed in new[] { 4, 17 }) {
                 OrderedProjectile.Seed = seed;
@@ -2188,6 +3559,99 @@ static class Check
         CheckRow(4, 1, 19, 6, 10, 0, 3, 0, 2, 7);
     }
 
+    static void CheckDirectBlocks(TmodFile file)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var blocks = typeof(Replay).GetProperty("Blocks", hidden).GetMethod.CreateDelegate<Func<int>>();
+        var bind = typeof(Registrar).Assembly.GetType("FactoryCompiler").GetMethod("BindFactories", hidden);
+        var direct = new AssemblyLoadContext("Direct constructors", isCollectible: true);
+        var singles = new AssemblyLoadContext("Indexed constructors", isCollectible: true);
+        var partial = new AssemblyLoadContext("Filtered constructors", isCollectible: true);
+        Action Build(AssemblyLoadContext context)
+        {
+            string path = typeof(Check).Assembly.Location;
+            var source = context.LoadFromAssemblyPath(path);
+            var helper = context.LoadFromAssemblyPath(path + ".factories").GetType("Flashpoint.Constructors", true);
+            var types = "HGFEDCBA".Where(c => context != partial || c != 'D').Select(c => source.GetType("ConstructorChecks." + c, true)).ToArray();
+            if (context == singles) {
+                var one = typeof(Registrar).GetMethod("BindFactory", hidden);
+                foreach (var t in types) one.Invoke(null, new object[] { t, helper.GetMethod("Create" + t.MetadataToken), null });
+            }
+            else bind.Invoke(null, new object[] { helper, types.ToList(), PackChecks.ReadIndex(helper.Assembly) });
+            typeof(PackIndex).GetMethod("Prepare", hidden).Invoke(null, new object[] { source, file, types, types.ToList() });
+            var mod = new FixtureMod();
+            typeof(Mod).GetProperty("Code").SetValue(mod, source);
+            typeof(Mod).GetField("loading", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(mod, true);
+            Action<Type> dispatch = mod.TryAutoload;
+            void Run() => PackIndex.ForEachAndAggregateExceptions(source, dispatch);
+            var created = source.GetType("ConstructorChecks.Probe", true).GetField("Created");
+            var seen = new List<Type>();
+            created.SetValue(null, (Action<Type>)seen.Add);
+            int before = blocks();
+            Run();
+            var expected = types.Reverse().Where(t => t.Name != "C").ToArray();
+            if (!seen.SequenceEqual(expected) || blocks() - before != (context == direct ? 1 : 0))
+                throw new Exception("Constructor block ignored discovery order, missing types or live attributes");
+            if (context == direct) {
+                seen.Clear();
+                created.SetValue(null, (Action<Type>)(t => { seen.Add(t); if (t.Name == "D") throw new FormatException(); }));
+                try { Run(); throw new Exception("Constructor error suppressed"); }
+                catch (TargetInvocationException e) when (e.InnerException is TargetInvocationException { InnerException: FormatException } &&
+                    e.Data["contentType"] as Type == expected[2]) { }
+                if (!seen.SequenceEqual(expected)) throw new Exception("Failed block retried or lost a constructor");
+                seen.Clear();
+                created.SetValue(null, (Action<Type>)seen.Add);
+                bool Reject(Func<Mod, ILoadable, bool> next, Mod owner, ILoadable content) =>
+                    content.GetType() == expected[2] ? throw new FormatException() : next(owner, content);
+                using (var hook = new Hook(typeof(Mod).GetMethod(nameof(Mod.AddContent), new[] { typeof(ILoadable) }),
+                    (Func<Func<Mod, ILoadable, bool>, Mod, ILoadable, bool>)Reject)) {
+                    try { Run(); throw new Exception("AddContent error suppressed"); }
+                    catch (TargetInvocationException e) when (e.InnerException is FormatException && e.Data["contentType"] as Type == expected[2]) { }
+                }
+                if (!seen.SequenceEqual(expected)) throw new Exception("AddContent failure changed constructor sequence");
+                seen.Clear();
+                created.SetValue(null, (Action<Type>)(t => { seen.Add(t); if (seen.Count == 1) Run(); }));
+                Run();
+                if (!seen.SequenceEqual(expected.Take(1).Concat(expected).Concat(expected.Skip(1))))
+                    throw new Exception("Nested registration changed the outer block cursor");
+                seen.Clear();
+                Hook late = null;
+                void Observe(Action<Mod, Type> next, Mod owner, Type t) { seen.Add(t); next(owner, t); }
+                created.SetValue(null, (Action<Type>)(t => {
+                    if (t.Name == "B") late = new Hook(typeof(Mod).GetMethod(nameof(Mod.TryAutoload)), (Action<Action<Mod, Type>, Mod, Type>)Observe);
+                }));
+                try { Run(); }
+                finally { late?.Dispose(); }
+                if (!seen.SequenceEqual(expected.Skip(2))) throw new Exception("Block bypassed a newly installed hook");
+            }
+            created.SetValue(null, null);
+            return Run;
+        }
+        try {
+            Build(partial);
+            var baseline = Build(singles);
+            var compiled = Build(direct);
+            double Time(Action run) {
+                int before = Registrar.Count;
+                long start = Stopwatch.GetTimestamp();
+                for (int i = 0; i < 512; i++) run();
+                double ms = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+                if (Registrar.Count - before != 512 * 7) throw new Exception("Incorrect registration count");
+                return ms;
+            }
+            Time(baseline); Time(compiled);
+            var a = new double[7];
+            var b = new double[7];
+            for (int i = 0; i < a.Length; i++) {
+                a[i] = Time(baseline); b[i] = Time(compiled);
+                b[i] += Time(compiled); a[i] += Time(baseline);
+            }
+            Array.Sort(a); Array.Sort(b);
+            Console.WriteLine($"Registration (7168 live operations, median of 7): indexed delegates {a[3]:F3} ms, direct blocks {b[3]:F3} ms");
+        }
+        finally { Replay.Clear(); direct.Unload(); singles.Unload(); partial.Unload(); }
+    }
+
     static void CheckRegistrationBatch(TmodFile file)
     {
         const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
@@ -2199,14 +3663,14 @@ static class Check
             var generated = copy.GetType(nameof(GeneratedContent), true);
             var excluded = copy.GetType(nameof(SampleTile), true);
             var custom = copy.GetType(typeof(Both).FullName, true);
-            var bind = typeof(Registrar).Assembly.GetType("FactoryCompiler").GetMethod("BindFactories", hidden)
-                .CreateDelegate<Action<Type, List<Type>>>();
+            var bind = typeof(Registrar).Assembly.GetType("FactoryCompiler").GetMethod("BindFactories", hidden);
+            var index = PackChecks.ReadIndex(helpers.Assembly);
             try {
-                bind(helpers, new() { typeof(GeneratedContent) });
+                bind.Invoke(null, new object[] { helpers, new List<Type> { typeof(GeneratedContent) }, index });
                 throw new Exception("Factory token from another load context was accepted");
             }
-            catch (InvalidDataException) { }
-            bind(helpers, new() { generated, excluded });
+            catch (TargetInvocationException ex) when (ex.InnerException is InvalidDataException) { }
+            bind.Invoke(null, new object[] { helpers, new List<Type> { generated, excluded }, index });
             var types = new[] { generated, excluded, custom };
             typeof(PackIndex).GetMethod("Prepare", hidden).Invoke(null, new object[] { copy, file, types, types.ToList() });
             var mod = new FixtureMod();
@@ -2257,6 +3721,58 @@ static class Check
         finally { Replay.Clear(); context.Unload(); }
     }
 
+    private delegate bool RankPair(Terraria.Item left, Terraria.Item right, out int a, out int b);
+
+    private static void CheckStorageIndexes(Terraria.Recipe[] rows, Dictionary<int, Terraria.Recipe[]> outputs)
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var trees = typeof(StoragePlan).GetMethod("Trees", hidden).MakeGenericMethod(typeof(Terraria.Recipe))
+            .CreateDelegate<Func<int, HashSet<int>, Dictionary<int, Terraria.Recipe[]>, List<Terraria.Recipe>,
+                Func<Terraria.Recipe, Terraria.Recipe>, List<Terraria.Recipe>>>();
+        var blocked = new List<Terraria.Recipe> { rows[1] };
+        var group = new HashSet<int> { 5, 19, 3, 6 };
+        int made = 0;
+        Terraria.Recipe Make(Terraria.Recipe recipe) { made++; return recipe; }
+        var disabled = typeof(Terraria.Recipe).GetProperty("Disabled");
+        disabled.SetValue(rows[2], true);
+        var grouped = trees(5, group, outputs, blocked, Make);
+        if (made != 3 || !grouped.SequenceEqual(new[] { rows[0], rows[0], rows[3] }))
+            throw new Exception("Tree expansion changed order, filtering or per-edge creation");
+        disabled.SetValue(rows[2], false);
+        blocked.Clear();
+        if (!trees(3, null, outputs, blocked, Make).SequenceEqual(outputs[3]) ||
+            !trees(5, group, outputs, blocked, Make).SequenceEqual(new[] { rows[2], rows[0], rows[1], rows[0], rows[3] }))
+            throw new Exception("Tree expansion retained a blocked or disabled recipe");
+
+        List<Terraria.Recipe> Stock() => group.SelectMany(id => outputs.GetValueOrDefault(id, Array.Empty<Terraria.Recipe>()))
+            .Where(row => !row.Disabled && !blocked.Any(b => ReferenceEquals(row, b))).Select(Make).ToList();
+        if (!Stock().SequenceEqual(trees(5, group, outputs, blocked, Make))) throw new Exception("Storage tree order differs from LINQ");
+        Func<Terraria.Recipe, Terraria.Recipe> factory = Make;
+        long start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < 2048; i++) Stock();
+        double stock = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        start = Stopwatch.GetTimestamp();
+        for (int i = 0; i < 2048; i++) trees(5, group, outputs, blocked, factory);
+        double flat = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+        Console.WriteLine($"Magic Storage tree expansion, 2048 groups: LINQ {stock:F2} ms, flat {flat:F2} ms");
+
+        var ranks = typeof(StoragePlan).GetField("ranks", hidden);
+        var remember = typeof(StoragePlan).GetMethod("Remember", hidden).CreateDelegate<Action<Terraria.Item, int>>();
+        var lookup = typeof(StoragePlan).GetMethod("TryRanks", hidden).CreateDelegate<RankPair>();
+        var left = rows[0].createItem;
+        var right = rows[2].createItem;
+        ranks.SetValue(null, new (Terraria.Item, int)[6]);
+        try {
+            remember(left, 23);
+            remember(right, 0);
+            if (!lookup(right, left, out int a, out int b) || a != 0 || b != 23 ||
+                lookup(rows[1].createItem, left, out _, out _) || lookup(left, rows[3].createItem, out _, out _))
+                throw new Exception("Sort ranks crossed item identities, argument order or bounds");
+        }
+        finally { ranks.SetValue(null, null); }
+        if (lookup(left, right, out _, out _)) throw new Exception("Sort ranks survived their sort");
+    }
+
     static void CheckRecipeRelationships()
     {
         const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
@@ -2294,6 +3810,7 @@ static class Check
         var byOutput = results(new[] { rows[3], rows[0], rows[2], rows[1], rows[0] });
         if (!byOutput.Keys.SequenceEqual(new[] { 6, 3, 5 }) || !byOutput[3].SequenceEqual(new[] { rows[0], rows[1], rows[0] }))
             throw new Exception("Magic Storage output key order, duplicates, or row order changed");
+        CheckStorageIndexes(rows, byOutput);
         var plan = typeof(StoragePlan).GetNestedType("FargoIndex", BindingFlags.NonPublic);
         var first = plan.GetMethod("First");
         object outputs = Activator.CreateInstance(plan), enchants = Activator.CreateInstance(plan);
@@ -2377,7 +3894,15 @@ static class Check
             CheckArchive();
             CheckOpcodes();
             CheckMedia();
+            CheckPresentationRecords();
+            if (args.Length == 5) {
+                CheckMusicBooks(args[2]);
+                CheckNoxusRegistration(assemblies[0], args[2]);
+            }
             CheckDaybreak();
+            CheckFargoOrder();
+            CheckTempest();
+            CheckTempestRegistration();
             CheckHookBatch();
             CheckMixedCompiler();
             CheckWorldEntry();

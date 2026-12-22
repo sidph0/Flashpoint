@@ -114,6 +114,7 @@ public static class HookLoading
             return;
         const string prefix = "Daybreak.Common.Features.Hooks.";
         var loader = daybreak.Code.GetType(prefix + "HookLoader", throwOnError: true);
+        FargoRegistration.Install(loader, Scans);
         index = new HookIndex(daybreak.Code.GetType(prefix + "BaseHookAttribute", throwOnError: true));
         foreach (var method in loader.GetMethods(BindingFlags.Static | BindingFlags.NonPublic)) {
             if (method.Name is "ResolveInstancedHooks" or "ResolveStaticHooks" or "CallOnLoads" or "CallOnUnloads")

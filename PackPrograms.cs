@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Mono.Cecil;
 using Mono.Cecil.Cil;
 using MonoMod.RuntimeDetour;
@@ -41,7 +42,8 @@ public static class PackPrograms
     private static readonly ConcurrentDictionary<Type, ProgramRow> Static = new(), Defaults = new();
     private static readonly ConcurrentDictionary<Type, string[]> Aliases = new();
     private static int names, statics, defaults;
-    internal static bool Hooked(MethodInfo method) => Detours.Contains(MonoMod.Core.Platforms.PlatformTriple.Current.GetIdentifiable(method));
+    internal static bool Hooked(MethodBase method) => Detours.Contains(MonoMod.Core.Platforms.PlatformTriple.Current.GetIdentifiable(method)) &&
+        DetourManager.GetDetourInfo(method).IsDetoured;
     private const string Engine = "tModLoader";
     private const string Bestiary = "Terraria.ID.NPCID/Sets/NPCBestiaryDrawModifiers";
     private const string DrawOffsets = "System.Collections.Generic.Dictionary`2<System.Int32," + Bestiary + ">";
@@ -73,6 +75,10 @@ public static class PackPrograms
             method.HasGenericParameters || !method.HasBody || method.IsSynchronized || method.Body.HasExceptionHandlers) return false;
         var ops = method.Body.Instructions;
         if (ops.Count < 2 || ops[^1].OpCode != OpCodes.Ret) return false;
+        // Retain the public merge calls, including their server checks and any detours.
+        if (method.IsStatic && method.Module.Assembly.Name.Name == "CalamityMod" && method.FullName is
+            "System.Void CalamityMod.CalamityUtils::RegisterBlendMergeWith(Terraria.ModLoader.ModTile,System.Int32)" or
+            "System.Void CalamityMod.CalamityUtils::MergeWithGeneral(System.Int32)") return true;
         if (method.IsStatic && ValueType(method.ReturnType) && method.Parameters.All(p => ValueType(p.ParameterType))) {
             // Preserve live getters and helper detours; admit only closed arithmetic
             // over parameters, primitive fields and vanilla price calculations.
@@ -98,25 +104,25 @@ public static class PackPrograms
             bit.DeclaringType.Scope?.Name == Engine && bit.FullName == "System.Void Terraria.BitsByte::set_Item(System.Int32,System.Boolean)";
     }
 
-    private static bool Helper(MethodReference call)
+    private static bool Helper(MethodReference call, Func<TypeReference, bool> external)
     {
         var owner = call.DeclaringType;
         string name = call.Name;
         if (call is MethodDefinition local) return ModHelper(local);
         if (name == ".ctor" && ValueType(owner)) return true;
         if (owner.Scope?.Name == "System.Collections" && owner.FullName == DrawOffsets) return name is "Add" or "set_Item";
-        if (owner.Scope?.Name == "System.Collections" && owner.FullName == "System.Collections.Generic.List`1<System.Int32>")
-            return name is ".ctor" or "Add";
-        if (owner.Scope?.Name == "System.Runtime.InteropServices" && owner.FullName == "System.Runtime.InteropServices.CollectionsMarshal" &&
+        if (IntList(owner)) return name is ".ctor" or "Add";
+        if (owner.Scope?.Name is "System.Runtime.InteropServices" or "System.Private.CoreLib" && owner.FullName == "System.Runtime.InteropServices.CollectionsMarshal" &&
             call is GenericInstanceMethod marshal && marshal.GenericArguments.Count == 1 && marshal.GenericArguments[0].MetadataType == MetadataType.Int32)
             return name is "SetCount" or "AsSpan";
-        if (owner.Scope?.Name == "System.Runtime" && owner.FullName == "System.Span`1<System.Int32>") return name == "get_Item";
+        if (owner.Scope?.Name is "System.Runtime" or "System.Private.CoreLib" && owner.FullName == "System.Span`1<System.Int32>") return name == "get_Item";
         if (owner.Scope?.Name != Engine) return false;
         if (call is GenericInstanceMethod id)
             return Lookup(id) || owner.FullName == "Terraria.ModLoader.ModContent" && id.GenericArguments.Count == 1 &&
-                id.GenericArguments[0] is TypeDefinition { IsPublic: true, HasGenericParameters: false } &&
-                name is "ItemType" or "ProjectileType" or "NPCType" or "TileType" or "WallType" or "BuffType" or
-                    "DustType" or "RarityType" or "MountType" or "PrefixType" or "GoreType" or "GetInstance";
+                !id.HasParameters && !id.HasThis && (id.GenericArguments[0] is TypeDefinition { IsPublic: true, HasGenericParameters: false } && name == "GetInstance" ||
+                id.ReturnType.MetadataType == MetadataType.Int32 && name is ("ItemType" or "ProjectileType" or "NPCType" or "TileType" or "WallType" or "BuffType" or
+                    "DustType" or "RarityType" or "MountType" or "PrefixType" or "GoreType" or "CloudType" or "TileEntityType" or "EmoteBubbleType") &&
+                (id.GenericArguments[0] is TypeDefinition localType ? localType.IsPublic && !localType.HasGenericParameters : external?.Invoke(id.GenericArguments[0]) == true));
         bool setter = name.StartsWith("set_", StringComparison.Ordinal);
         return owner.FullName switch {
             "Terraria.ModLoader.ModItem" => name is "get_Item" or "get_Type",
@@ -180,8 +186,14 @@ public static class PackPrograms
             (field.FieldType.IsArray || field.FieldType.FullName is DrawOffsets or "System.Collections.Generic.List`1<System.Int32>" || owner.Name is "SoundID" or "AmmoID");
     }
 
-    private static bool Data(TypeReference type) => ValueType(type) || type is ArrayType { IsVector: true } array && ValueType(array.ElementType) ||
-        type.Scope?.Name == "System.Collections" && type.FullName == "System.Collections.Generic.List`1<System.Int32>";
+    private static bool Data(TypeReference type) => ValueType(type) ||
+        type is ArrayType { IsVector: true } array && (ValueType(array.ElementType) || IntList(array.ElementType)) || IntList(type);
+    private static bool IntList(TypeReference type) => type.Scope?.Name is "System.Collections" or "System.Private.CoreLib" &&
+        type.FullName == "System.Collections.Generic.List`1<System.Int32>";
+
+    private static bool DamageInstance(FieldDefinition field) => field.IsAssembly && field.IsStatic && field.Name == "Instance" &&
+        field.FieldType == field.DeclaringType && field.DeclaringType.IsPublic && !field.DeclaringType.HasGenericParameters &&
+        field.DeclaringType.BaseType?.Scope?.Name == Engine && field.DeclaringType.BaseType.FullName == "Terraria.ModLoader.DamageClass";
 
     private static TypeReference Root(TypeDefinition type)
     {
@@ -192,7 +204,7 @@ public static class PackPrograms
 
     // Copy only complete straight-line programs. Keep the CLR's typed stack,
     // including overflow, narrowing, repeated reads and chained assignments.
-    internal static bool Eligible(TypeDefinition type, MethodDefinition method)
+    private static bool Eligible(TypeDefinition type, MethodDefinition method, Func<TypeReference, bool> external)
     {
         var root = Root(type);
         if (root?.Scope?.Name != Engine || !method.HasBody || method.HasParameters || method.HasGenericParameters ||
@@ -216,6 +228,7 @@ public static class PackPrograms
                 Code.Stelem_I1 or Code.Stelem_I2 or Code.Stelem_I4 or Code.Stelem_R4 or Code.Stelem_Ref or
                 Code.Ldelem_I4 or Code.Ldelem_U1 or Code.Ldelem_Ref or Code.Ldelem_R4 or Code.Ldelem_U2 or Code.Ldelem_I2 or
                 Code.Stind_I4 or Code.Ceq or Code.Cgt or Code.Clt or Code.Cgt_Un or Code.Clt_Un => true,
+                Code.Ldsfld when op.Operand is FieldDefinition damage && DamageInstance(damage) => true,
                 Code.Ldsfld or Code.Stsfld when op.Operand is FieldDefinition data => data.IsPublic && data.IsStatic && !data.IsLiteral &&
                     data.DeclaringType.IsPublic && !data.DeclaringType.HasGenericParameters && Data(data.FieldType) &&
                     (op.OpCode == OpCodes.Ldsfld || method.Name == "SetStaticDefaults" && !data.IsInitOnly),
@@ -224,7 +237,7 @@ public static class PackPrograms
                     !local.IsInitOnly && Global(local.DeclaringType) && ValueType(local.FieldType),
                 Code.Ldfld or Code.Stfld => op.Operand is FieldReference field && field.DeclaringType.Scope?.Name == Engine &&
                     field.DeclaringType.FullName is "Terraria.Entity" or "Terraria.Item" or "Terraria.Projectile" or "Terraria.NPC" or Bestiary,
-                Code.Call or Code.Callvirt or Code.Newobj => Helper((MethodReference)op.Operand),
+                Code.Call or Code.Callvirt or Code.Newobj => Helper((MethodReference)op.Operand, external),
                 Code.Newarr or Code.Initobj or Code.Stelem_Any or Code.Ldelem_Any => ValueType((TypeReference)op.Operand),
                 _ => false
             };
@@ -240,36 +253,77 @@ public static class PackPrograms
     private static IEnumerable<Instruction> Lower(MethodDefinition method)
     {
         var ops = method.Body.Instructions;
-        string getter = method.Name == "SetDefaults" ? Root(method.DeclaringType).FullName switch {
+        string receiver = method.Name == "SetDefaults" ? Root(method.DeclaringType).FullName : null;
+        string getter = receiver switch {
             "Terraria.ModLoader.ModItem" => "get_Item", "Terraria.ModLoader.ModNPC" => "get_NPC",
             "Terraria.ModLoader.ModProjectile" => "get_Projectile", _ => null
-        } : null;
-        bool Store(int i) => i + 3 < ops.Count && ops[i].OpCode == OpCodes.Ldarg_0 && ops[i + 1].OpCode == OpCodes.Call &&
+        };
+        bool Receiver(int i) => i + 1 < ops.Count && ops[i].OpCode == OpCodes.Ldarg_0 && ops[i + 1].OpCode == OpCodes.Call &&
             ops[i + 1].Operand is MethodReference call && call.Name == getter && call.DeclaringType.Scope?.Name == Engine &&
-            ops[i + 2].OpCode.Code is >= Code.Ldc_I4_M1 and <= Code.Ldc_R8 && ops[i + 3].OpCode == OpCodes.Stfld;
+            call.DeclaringType.FullName == receiver && !call.HasParameters && call.HasThis;
         for (int i = 0; i < ops.Count;) {
-            if (getter == null || !Store(i)) { yield return ops[i++]; continue; }
-            yield return ops[i];
-            yield return ops[i + 1];
-            while (Store(i + 4)) {
-                yield return Instruction.Create(OpCodes.Dup);
-                yield return ops[i + 2];
-                yield return ops[i + 3];
-                i += 4;
+            if (getter == null || !Receiver(i)) { yield return ops[i++]; continue; }
+            yield return ops[i++];
+            yield return ops[i++];
+            // Both a following literal store and the receiver stack for
+            // width = height = ... can reuse this exact unhooked wrapper.
+            // Leave the RHS, locals and store order untouched.
+            while (true) {
+                if (Receiver(i)) {
+                    yield return Instruction.Create(OpCodes.Dup);
+                    i += 2;
+                }
+                else if (Receiver(i + 2) && ops[i].OpCode.Code is >= Code.Ldc_I4_M1 and <= Code.Ldc_R8 && ops[i + 1].OpCode == OpCodes.Stfld) {
+                    yield return Instruction.Create(OpCodes.Dup);
+                    yield return ops[i];
+                    yield return ops[i + 1];
+                    i += 4;
+                }
+                else break;
             }
-            yield return ops[i + 2];
-            yield return ops[i + 3];
-            i += 4;
         }
     }
 
-    internal static void Emit(ModuleDefinition mod, TypeDefinition owner)
+    // .NET 8 resolves only this exact field on the imported class. Do not bake
+    // the singleton into the factory; Load/Unload can replace it at any time.
+    private static MethodDefinition DamageAccessor(TypeDefinition owner, FieldDefinition field)
     {
         var code = owner.Module;
+        var type = code.ImportReference(field.DeclaringType);
+        var method = new MethodDefinition("Instance" + field.MetadataToken.ToInt32(),
+            Mono.Cecil.MethodAttributes.Private | Mono.Cecil.MethodAttributes.Static | Mono.Cecil.MethodAttributes.HideBySig,
+            new ByReferenceType(type));
+        method.Parameters.Add(new ParameterDefinition(type));
+        var attr = new CustomAttribute(code.ImportReference(typeof(UnsafeAccessorAttribute).GetConstructors().Single()));
+        attr.ConstructorArguments.Add(new CustomAttributeArgument(code.TypeSystem.Int32, (int)UnsafeAccessorKind.StaticField));
+        attr.Properties.Add(new Mono.Cecil.CustomAttributeNamedArgument(nameof(UnsafeAccessorAttribute.Name), new CustomAttributeArgument(code.TypeSystem.String, field.Name)));
+        method.CustomAttributes.Add(attr);
+        owner.Methods.Add(method);
+        return method;
+    }
+
+    internal static void Emit(ModuleDefinition mod, TypeDefinition owner, IReadOnlyDictionary<string, string> paths = null)
+    {
+        var code = owner.Module;
+        var accessors = new Dictionary<FieldDefinition, MethodDefinition>();
+        var dependencies = new Dictionary<string, HashSet<string>>();
+        // Only inspect pinned inputs. Never resolve optional assemblies through
+        // the process search path, or turn a live ModContent call into an ID.
+        bool External(TypeReference type) {
+            if (paths == null || type is TypeSpecification || type.Scope is not AssemblyNameReference assembly ||
+                !paths.TryGetValue(assembly.Name, out string path)) return false;
+            if (!dependencies.TryGetValue(assembly.FullName, out var names)) {
+                using var image = ModuleDefinition.ReadModule(path);
+                if (image.Assembly.Name.FullName != assembly.FullName) return false;
+                names = image.Types.Where(t => t.IsPublic && !t.HasGenericParameters).Select(t => t.FullName).ToHashSet();
+                dependencies.Add(assembly.FullName, names);
+            }
+            return names.Contains(type.FullName);
+        }
         foreach (var type in mod.Types) {
             if (type.IsAbstract || !type.IsPublic || type.HasGenericParameters || type.BaseType == null) continue;
             foreach (var method in type.Methods) {
-                if (method.Name is not ("SetDefaults" or "SetStaticDefaults") || !Eligible(type, method)) continue;
+                if (method.Name is not ("SetDefaults" or "SetStaticDefaults") || !Eligible(type, method, External)) continue;
                 var target = new MethodDefinition("Apply" + method.MetadataToken.ToInt32(), Mono.Cecil.MethodAttributes.Public | Mono.Cecil.MethodAttributes.Static, code.TypeSystem.Void);
                 target.Parameters.Add(new ParameterDefinition(code.ImportReference(typeof(ModType))));
                 owner.Methods.Add(target);
@@ -278,11 +332,27 @@ public static class PackPrograms
                 foreach (var local in method.Body.Variables)
                     target.Body.Variables.Add(new VariableDefinition(code.ImportReference(local.VariableType)));
                 var receiver = code.ImportReference(Root(type));
+                VariableDefinition cached = null;
                 foreach (var op in Lower(method)) {
                     switch (op.Operand) {
-                        case null:
-                            il.Emit(op.OpCode);
-                            if (op.OpCode == OpCodes.Ldarg_0) il.Emit(OpCodes.Castclass, receiver);
+                        case null when op.OpCode == OpCodes.Ldarg_0:
+                            if (cached != null) { il.Emit(OpCodes.Ldloc_S, cached); break; }
+                            il.Emit(OpCodes.Ldarg_0);
+                            il.Emit(OpCodes.Castclass, receiver);
+                            if (CacheReceiver(method)) {
+                                cached = new VariableDefinition(receiver);
+                                target.Body.Variables.Add(cached);
+                                il.Emit(OpCodes.Dup);
+                                il.Emit(OpCodes.Stloc_S, cached);
+                            }
+                            break;
+                        case null: il.Emit(op.OpCode); break;
+                        case FieldDefinition field when DamageInstance(field):
+                            if (!accessors.TryGetValue(field, out var accessor))
+                                accessors.Add(field, accessor = DamageAccessor(owner, field));
+                            il.Emit(OpCodes.Ldnull);
+                            il.Emit(OpCodes.Call, accessor);
+                            il.Emit(OpCodes.Ldind_Ref);
                             break;
                         case int n: il.Emit(op.OpCode, n); break;
                         case sbyte b: il.Emit(op.OpCode, b); break;
@@ -299,6 +369,11 @@ public static class PackPrograms
             }
         }
     }
+
+    // The ModType argument never changes. Cache its checked cast, not the
+    // mutable entity, Type property, or an ID returned by ModContent.
+    private static bool CacheReceiver(MethodDefinition method) => method.Body.Variables.Count < 256 &&
+        Lower(method).Where(op => op.OpCode == OpCodes.Ldarg_0).Skip(1).Any();
 
     // Capture only immutable, engine-defined attribute results. Name, FullName,
     // duplicate checks and mod ownership still come from the live registration.
@@ -321,7 +396,8 @@ public static class PackPrograms
         if (!FixedPack.Active()) return;
         var data = StartupCache.Current.Read(Forge.Slot(file) + ".aliases", 4 << 20, key);
         var valid = AssemblyManager.GetLoadableTypes(mod).ToHashSet();
-        RecipePlan.Bind(mod, valid);
+        var index = FixedPack.Factories(mod).Index;
+        index.Recipes?.Bind(mod, valid);
         if (data != null) {
             using var reader = new BinaryReader(new MemoryStream(data, false));
             var byToken = valid.ToDictionary(t => t.MetadataToken);
@@ -334,43 +410,65 @@ public static class PackPrograms
                 if (byToken.TryGetValue(token, out var type)) Aliases.TryAdd(type, row);
             }
         }
-        BindPrograms(mod, FactoryCompiler.Helpers(mod), valid, Audit);
+        BindPrograms(mod, FactoryCompiler.Helpers(mod), valid, Audit, index);
     }
 
     // Audit the actual loaded programs without running any setup effect twice.
     private static bool Matches(MethodDefinition source, MethodDefinition target)
     {
         static string Scope(MemberReference member) {
+            // Primitive locals and generic arguments encode an element kind, not
+            // an assembly reference. Cecil may synthesize a different core scope.
+            if (member is TypeReference { IsPrimitive: true } primitive) return primitive.MetadataType.ToString();
             var scope = (member as TypeReference ?? member.DeclaringType).Scope;
             return scope is ModuleDefinition module ? module.Assembly.Name.FullName : scope.ToString();
         }
         static bool Same(object a, object b) => a switch {
+            GenericInstanceMethod x => b is GenericInstanceMethod y && x.FullName == y.FullName && Scope(x) == Scope(y) &&
+                x.GenericArguments.Select(Scope).SequenceEqual(y.GenericArguments.Select(Scope)),
             MemberReference x => b is MemberReference y && x.FullName == y.FullName && Scope(x) == Scope(y),
             VariableDefinition x => b is VariableDefinition y && x.Index == y.Index,
             _ => Equals(a, b)
         };
-        if (source.Body.InitLocals != target.Body.InitLocals || !source.Body.Variables.Select(v => v.VariableType.FullName)
-            .SequenceEqual(target.Body.Variables.Select(v => v.VariableType.FullName))) return false;
+        if (!Eligible(source.DeclaringType, source, t => t.Scope is AssemblyNameReference && t is not TypeSpecification)) return false;
+        var root = Root(source.DeclaringType);
+        bool cache = CacheReceiver(source), stored = false;
+        int locals = source.Body.Variables.Count;
+        if (source.Body.InitLocals != target.Body.InitLocals || target.Body.Variables.Count != locals + (cache ? 1 : 0) ||
+            cache && !Same(root, target.Body.Variables[locals].VariableType)) return false;
+        for (int n = 0; n < locals; n++)
+            if (!Same(source.Body.Variables[n].VariableType, target.Body.Variables[n].VariableType)) return false;
         var code = target.Body.Instructions;
         int i = 0;
-        if (!Eligible(source.DeclaringType, source)) return false;
+        bool Take(OpCode op, object operand = null) => i < code.Count && code[i].OpCode == op && Same(operand, code[i++].Operand);
         foreach (var op in Lower(source)) {
-            if (i >= code.Count || code[i].OpCode != op.OpCode || !Same(op.Operand, code[i].Operand)) return false;
-            i++;
-            if (op.OpCode == OpCodes.Ldarg_0 && (i >= code.Count || code[i].OpCode != OpCodes.Castclass ||
-                !Same(code[i++].Operand, Root(source.DeclaringType)))) return false;
+            if (op.Operand is FieldDefinition field && DamageInstance(field)) {
+                if (!Take(OpCodes.Ldnull) || i >= code.Count || code[i].OpCode != OpCodes.Call ||
+                    code[i++].Operand is not MethodDefinition read || read.Name != "Instance" + field.MetadataToken.ToInt32() ||
+                    !read.IsStatic || read.RVA != 0 || read.Parameters.Count != 1 || !Same(field.DeclaringType, read.Parameters[0].ParameterType) ||
+                    read.ReturnType is not ByReferenceType result || !Same(field.FieldType, result.ElementType) ||
+                    read.CustomAttributes.Single().AttributeType.FullName != typeof(UnsafeAccessorAttribute).FullName || !Take(OpCodes.Ldind_Ref)) return false;
+            }
+            else if (op.OpCode == OpCodes.Ldarg_0) {
+                if (stored) { if (!Take(OpCodes.Ldloc_S, target.Body.Variables[locals])) return false; continue; }
+                if (!Take(OpCodes.Ldarg_0) || !Take(OpCodes.Castclass, root)) return false;
+                if (cache && (!Take(OpCodes.Dup) || !Take(OpCodes.Stloc_S, target.Body.Variables[locals]))) return false;
+                stored = cache;
+            }
+            else if (!Take(op.OpCode, op.Operand)) return false;
         }
         return i == code.Count;
     }
 
-    private static void BindPrograms(Assembly mod, Type helpers, HashSet<Type> valid, bool audit)
+    private static void BindPrograms(Assembly mod, Type helpers, HashSet<Type> valid, bool audit, FactoryIndex index)
     {
         using var original = audit ? ModuleDefinition.ReadModule(mod.Location) : null;
         using var compiled = audit ? ModuleDefinition.ReadModule(helpers.Assembly.Location) : null;
         var module = mod.ManifestModule;
-        foreach (var generated in helpers.GetMethods(BindingFlags.Static | BindingFlags.Public | BindingFlags.DeclaredOnly)) {
-            if (!generated.Name.StartsWith("Apply", StringComparison.Ordinal)) continue;
-            var method = (MethodInfo)module.ResolveMethod(int.Parse(generated.Name.AsSpan(5)));
+        var methods = index.Methods(helpers);
+        foreach (var (source, helper) in index.Defaults) {
+            var generated = methods[helper];
+            var method = (MethodInfo)module.ResolveMethod(source);
             if (method.Name is not ("SetDefaults" or "SetStaticDefaults") || !method.IsVirtual || method.IsStatic || method.ReturnType != typeof(void))
                 throw new InvalidDataException("Invalid initialization callback");
             if (!valid.Contains(method.DeclaringType)) continue;

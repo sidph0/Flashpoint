@@ -88,7 +88,7 @@ public static class FastLoad
         var result = new List<MethodInfo>();
         foreach (Type type in types) {
             // Only HookPreparation knows which generated originals this pack uses.
-            if (type.Module == typeof(Mod).Module && type.IsNestedPrivate && type.Name == "<Flashpoint>") continue;
+            if (type.Module == typeof(Mod).Module && type.IsNestedPrivate && type.Name is "<Flashpoint>" or "<OnLinks>") continue;
             foreach (MethodInfo method in type.GetMethods(flags))
                 if (!method.IsAbstract && !method.ContainsGenericParameters && seen.Add(method.MethodHandle) && method.GetMethodBody() != null)
                     result.Add(method);
@@ -121,7 +121,14 @@ public static class FastLoad
     public static void Registering(Mod mod)
     {
         PackIndex.RegisteredOrder = -1;
-        Volatile.Write(ref registering, Array.IndexOf(ModLoader.Mods, mod));
+        var mods = ModLoader.Mods;
+        int index = Array.IndexOf(mods, mod);
+        Volatile.Write(ref registering, index);
+        if (StartupCache.Current?.Registration is { } schedule) {
+            schedule.Begin();
+            // Keep even the final worker drain inside the first LoadModContent.
+            if (index == mods.Length - 1) schedule.Stop();
+        }
     }
     public static void Compiling(Mod mod) => Volatile.Write(ref compiling, Array.IndexOf(ModLoader.Mods, mod));
     public static void RegistrationDone() => Volatile.Write(ref registering, int.MaxValue);
@@ -187,6 +194,7 @@ public static class FastLoad
             bool hooks = StartupCache.Current?.Hooks?.Completion.IsCompleted == false;
             bool assets = AssetPrediction.Reading;
             int width = Width(cores, Volatile.Read(ref registering), Volatile.Read(ref compiling), pending, hooks, assets);
+            if (StartupCache.Current?.Registration is { } prep) width = Math.Max(1, width - prep.Width);
             samples++;
             if (pending >= cores) {
                 busy++;
@@ -334,14 +342,21 @@ public static class FastLoad
                 }
                 width = 0;
             }
+            var hooks = StartupCache.Current?.Hooks is { HasRequests: true } planHooks ? planHooks : null;
             ValueTask Compile((Window, int) work, CancellationToken cancel)
             {
                 var (window, index) = work;
                 int end = Math.Min(window.Methods.Length, (index + 1) * BatchSize);
                 long begin = Stopwatch.GetTimestamp();
+                Module owner = null;
+                HashSet<int> targets = null;
                 for (int i = index * BatchSize; i < end; i++) {
                     cancel.ThrowIfCancellationRequested();
-                    compile(window.Methods[i]);
+                    var method = window.Methods[i];
+                    compile(method);
+                    if (hooks == null || method is not MethodInfo info) continue;
+                    if (owner != info.Module) targets = hooks.Targets(owner = info.Module);
+                    if (targets != null && targets.Contains(info.MetadataToken)) hooks.PrepareApproved(info);
                 }
                 window.Costs[index] = (int)Math.Min(int.MaxValue, Stopwatch.GetTimestamp() - begin);
                 return ValueTask.CompletedTask;

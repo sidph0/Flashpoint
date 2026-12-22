@@ -15,6 +15,8 @@ public static class Registrar
         public Func<int, ILoadable> Create;
         public int Index;
         public Func<ILoadable> Compiled;
+        public MethodInfo Factory, Block;
+        public Action<Batch> Run;
         public ConstructorInfo Constructor;
         public bool NoAliases;
         public int Order = int.MaxValue;
@@ -23,7 +25,8 @@ public static class Registrar
     [ThreadStatic] private static Type activeType;
     [ThreadStatic] private static Entry active;
     private static Entry Find(Type type) => type == activeType ? active : Entries.TryGetValue(type, out var entry) ? entry : null;
-    internal static void Bind(Type type, Func<ILoadable> factory) => Entries.Add(type, new Entry { Compiled = factory });
+    internal static void BindFactory(Type type, MethodInfo factory, MethodInfo block) =>
+        Entries.Add(type, new Entry { Factory = factory, Block = block });
     private static readonly Type[] Categories = { typeof(ModItem), typeof(ModNPC), typeof(ModProjectile), typeof(ModTile), typeof(ModWall), typeof(ModBuff) };
     private static readonly int[] Counts = new int[Categories.Length];
     private static int total;
@@ -71,13 +74,35 @@ public static class Registrar
                 entry.Order = i;
                 // Only pinned, typed public factories enter the ordered program.
                 // A null instruction is a barrier: dispatch that type through tML.
-                if (entry.Compiled != null) (batch ??= new Entry[types.Length])[i] = entry;
+                if (entry.Factory != null) (batch ??= new Entry[types.Length])[i] = entry;
             }
             int category = (flags >> 4) - 1;
             if ((uint)category < counts.Length) counts[category]++;
         }
+        if (batch != null) {
+            for (int i = 0; i < batch.Length; i++) {
+                if (batch[i] is not { } first) continue;
+                if (first.Block is { } block) {
+                    // Every Create return type was checked against the live Type.
+                    // Never JIT a group across missing types or custom dispatch.
+                    int token = first.Factory.MetadataToken;
+                    int count = block.MetadataToken - token;
+                    if (count >= 2 && count <= batch.Length - i) {
+                        int j = 1;
+                        while (j < count && batch[i + j]?.Factory?.MetadataToken == token + j) j++;
+                        if (j == count) {
+                            first.Run = block.CreateDelegate<Action<Batch>>();
+                            i += count - 1;
+                            continue;
+                        }
+                    }
+                }
+                first.Compiled = first.Factory.CreateDelegate<Func<ILoadable>>();
+            }
+        }
         Interlocked.Add(ref total, types.Length);
-        for (int i = 0; i < counts.Length; i++) Interlocked.Add(ref Counts[i], counts[i]);
+        for (int i = 0; i < counts.Length; i++)
+            if (counts[i] != 0) Interlocked.Add(ref Counts[i], counts[i]);
         return batch;
     }
 
@@ -107,6 +132,66 @@ public static class Registrar
         catch (Exception e) { throw new TargetInvocationException(e); }
         finally { activeType = previousType; active = previous; }
     }
+    // One cursor per enumeration, including nested ones. A failing operation
+    // leaves Position on the failing type; Replay resumes at the next one.
+    public sealed class Batch
+    {
+        private readonly Mod mod;
+        private readonly Type[] types;
+        private readonly HashSet<Type> disabled;
+        private readonly Action<Type> fallback;
+        private long start;
+        private bool constructing, adding;
+        internal int Position;
+
+        internal Batch(Mod mod, Type[] types, HashSet<Type> disabled, Action<Type> fallback)
+        {
+            this.mod = mod;
+            this.types = types;
+            this.disabled = disabled;
+            this.fallback = fallback;
+        }
+
+        internal void Execute(int position, Action<Batch> run)
+        {
+            Position = position;
+            try { run(this); }
+            catch (Exception ex) when (constructing || adding) {
+                var cause = constructing ? new TargetInvocationException(ex) : ex;
+                constructing = adding = false;
+                throw new TargetInvocationException(cause);
+            }
+        }
+
+        public bool Begin()
+        {
+            var type = types[Position];
+            if (disabled?.Contains(type) == true) { Position++; return false; }
+            if (Replay.AutoloadDetoured) {
+                fallback(type);
+                Position++;
+                return false;
+            }
+            PackIndex.RegisteredOrder = Position;
+            adding = true;
+            if (LoadProfile.Audit) start = LoadProfile.Begin();
+            constructing = true;
+            return true;
+        }
+
+        public void Add(object value)
+        {
+            constructing = false;
+            var instance = (ILoadable)value;
+            if (LoadProfile.Audit) LoadProfile.EndInstance(start, "Constructor.Generated", instance);
+            mod.AddContent(instance);
+            Interlocked.Increment(ref registrations);
+            adding = false;
+            Replay.Applied++;
+            Position++;
+        }
+    }
+
     public static string[] EmptyAliases() => Array.Empty<string>();
 
     internal static void Reserve() => SizeRegistries(StartupCache.Current, false);
@@ -235,11 +320,15 @@ public static class Registrar
     private static void Register(Mod mod, Entry entry)
     {
         ILoadable instance;
-        bool generated = entry.Compiled != null || entry.Create != null;
+        bool generated = entry.Factory != null || entry.Create != null;
         if (!generated && entry.Constructor == null) return;
         long start = LoadProfile.Audit ? LoadProfile.Begin() : 0;
         if (generated) {
-            try { instance = entry.Compiled != null ? entry.Compiled() : entry.Create(entry.Index); }
+            try {
+                instance = entry.Factory != null
+                    ? (entry.Compiled ??= entry.Factory.CreateDelegate<Func<ILoadable>>())()
+                    : entry.Create(entry.Index);
+            }
             catch (Exception ex) { throw new TargetInvocationException(ex); }
         }
         else {
