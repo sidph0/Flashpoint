@@ -48,6 +48,15 @@ foreach ($dir in 'Libraries','Content','dotnet') {
     Copy-Item "$steam\$dir\*" "$client\$dir" -Recurse -Force
 }
 Copy-Item "$steam\tModLoader.runtimeconfig*.json", "$steam\tModLoader.xml" $client -Force
+# From FastStart. Loading allocates enough for four collector threads, and hot
+# methods should not wait for a quiet period that loading never has.
+$runtimeConfig = Get-Content "$steam\tModLoader.runtimeconfig.json" -Raw | ConvertFrom-Json -AsHashtable
+$runtimeConfig.runtimeOptions.configProperties += @{
+    'System.GC.Server' = $true
+    'System.GC.HeapCount' = 4
+    'System.Runtime.TieredCompilation.CallCountingDelayMs' = 0
+}
+$runtimeConfig | ConvertTo-Json -Depth 10 | Set-Content "$client\tModLoader.runtimeconfig.json" -Encoding utf8NoBOM
 $sources = foreach ($name in 'ServerProfiles','HookLoading','Loading','Startup','StartupCache','Forge','LoadProfile','Registrar','FixedPack','HookBatch','MixedCompiler','WorldEntry','AssetPrediction','HookPreparation','AssetIndex','PackIndex','RecipeItems','HookPlan','RecipePlan','ItemTemplates','CalamityPlan','CriticalPath','ContentDatabase','Presentation','Snapshot') { "$PSScriptRoot\$name.cs" }
 $sources += foreach ($name in 'Replay','FactoryCompiler','GlobalPlan','Ingredients') { "$PSScriptRoot\$name.cs" }
 $sources += "$PSScriptRoot\AudioReplay.cs", "$PSScriptRoot\FontPreparation.cs", "$PSScriptRoot\WorkshopPages.cs"
@@ -63,7 +72,7 @@ $sources += "$PSScriptRoot\FargoRegistration.cs", "$PSScriptRoot\NoxusRegistrati
 $sources += "$PSScriptRoot\TempestRegistration.cs"
 $terrariaHooks = "$steam\Libraries\TerrariaHooks\0.0.0.0\TerrariaHooks.dll"
 $refs += $terrariaHooks
-$sources += "$PSScriptRoot\NativeLink.cs"
+$sources += "$PSScriptRoot\NativeLink.cs", "$PSScriptRoot\HookCompiler.cs"
 Compile FastLoad library "$client\FastLoad.dll" $refs $sources
 Compile ForgeMain exe "$client\Forge.dll" ($refs + "$client\FastLoad.dll")
 
@@ -575,6 +584,37 @@ try {
         TimeDetour (One ($state.Methods | Where-Object Name -eq UpdateChain))
         $rt.Write("$client\$detour", [WriterParameters]@{WriteSymbols=$true})
     } finally { $rt.Dispose() }
+
+    # Let workers compile MonoMod's generated methods. Only a detour's source
+    # needs machine code at once; every other caller just needs an address.
+    $platform = 'Libraries\monomod.core\1.3.2\lib\net8.0\MonoMod.Core.dll'
+    if ((Get-FileHash "$steam\$platform").Hash -ne '32D22E9AA161059518DDB5BD4C1403630A0A9CD882ED44EC2512E6576C8D33E8') { throw 'Unexpected MonoMod.Core build' }
+    $mc = [ModuleDefinition]::ReadModule("$steam\$platform", [ReaderParameters]@{ReadSymbols=$true; AssemblyResolver=$resolver})
+    try {
+        function CompilerHook($name) { $mc.ImportReference((One ($helper.GetType('HookCompiler').Methods | Where-Object Name -eq $name))) }
+        $compileNow = One ($mc.GetType('MonoMod.Core.Platforms.PlatformTriple').Methods | Where-Object Name -eq Compile)
+        $il = $compileNow.Body.GetILProcessor()
+        $first = $compileNow.Body.Instructions[0]
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ldarg_1))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Call, (CompilerHook Defer)))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Brfalse_S, $first))
+        $il.InsertBefore($first, $il.Create([OpCodes]::Ret))
+        $getHandle = One ($mc.GetType('MonoMod.Core.Platforms.Runtimes.FxCoreBaseRuntime').Methods | Where-Object Name -eq GetMethodHandle)
+        $il = $getHandle.Body.GetILProcessor()
+        $dynamic = $getHandle.Body.Instructions[5]
+        if ($dynamic.Offset -ne 10 -or $getHandle.Body.Variables[1].VariableType.Name -ne 'RuntimeMethodHandle') { throw 'Unexpected GetMethodHandle body' }
+        $il.InsertBefore($dynamic, $il.Create([OpCodes]::Ldloc_0))
+        $il.InsertBefore($dynamic, $il.Create([OpCodes]::Ldloca_S, $getHandle.Body.Variables[1]))
+        $il.InsertBefore($dynamic, $il.Create([OpCodes]::Call, (CompilerHook Pending)))
+        $il.InsertBefore($dynamic, $il.Create([OpCodes]::Brfalse_S, $dynamic))
+        $il.InsertBefore($dynamic, $il.Create([OpCodes]::Ldloc_1))
+        $il.InsertBefore($dynamic, $il.Create([OpCodes]::Ret))
+        $createDetour = One ($mc.GetType('MonoMod.Core.Platforms.PlatformTripleDetourFactory/Detour').Methods | Where-Object Name -eq CreateDetour)
+        $sourceCompile = One ($createDetour.Body.Instructions | Where-Object { $_.Operand.Name -eq 'Compile' -and $_.Previous.Operand.Name -eq 'get_Source' })
+        $sourceCompile.OpCode = [OpCodes]::Call
+        $sourceCompile.Operand = CompilerHook CompileSource
+        $mc.Write("$client\$platform", [WriterParameters]@{WriteSymbols=$true})
+    } finally { $mc.Dispose() }
 
     # Restore a matching minimized main menu before initializing FNA or Steam.
     $entry = $engine.EntryPoint

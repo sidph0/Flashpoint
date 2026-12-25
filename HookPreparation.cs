@@ -79,6 +79,7 @@ public sealed class HookPreparation : IDisposable
 
     internal HookPreparation(StartupCache cache)
     {
+        HookCompiler.Start(cache);
         if (FixedPack.Active() && cache.ReadEntryPlan("mod-hooks", ModLimit * RecordSize) is { } hints)
             ReadTargets(hints);
         byte[] saved = cache.Read("hooks", Limit * sizeof(int));
@@ -121,7 +122,7 @@ public sealed class HookPreparation : IDisposable
                         var compiled = Original(target);
                         if (compiled != null) {
                             // Crossgen2 can leave a very large body for the JIT.
-                            if (FixedPack.Active()) MonoMod.Core.Platforms.PlatformTriple.Current.Compile(compiled);
+                            if (FixedPack.Active()) HookCompiler.CompileNow(compiled);
                             if (copies == 0) return;
                         }
                         else if (target.GetMethodBody() == null) return;
@@ -130,7 +131,7 @@ public sealed class HookPreparation : IDisposable
                         try {
                             if (compiled == null) {
                                 var method = definition.Generate();
-                                if (FixedPack.Active()) MonoMod.Core.Platforms.PlatformTriple.Current.Compile(method);
+                                if (FixedPack.Active()) HookCompiler.CompileNow(method);
                                 Generated.Add(definition, new Prepared(method, Stopwatch.GetTimestamp() - start));
                             }
                             for (int n = 1; n <= copies && !stop.IsCancellationRequested; n++)
@@ -174,7 +175,7 @@ public sealed class HookPreparation : IDisposable
             var definition = new DynamicMethodDefinition(method);
             try {
                 var generated = definition.Generate();
-                MonoMod.Core.Platforms.PlatformTriple.Current.Compile(generated);
+                HookCompiler.CompileNow(generated);
                 Generated.Add(definition, new Prepared(generated, 0));
                 if (!ready.TryAdd(method, definition)) definition.Dispose();
             }
@@ -340,6 +341,7 @@ public sealed class HookPreparation : IDisposable
     public void Dispose()
     {
         stop.Cancel();
+        HookCompiler.Stop();
         workers.GetAwaiter().GetResult();
         foreach (var entry in edits)
             if (edits.TryRemove(entry.Key, out var unusedCopy)) unusedCopy.Dispose();

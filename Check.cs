@@ -2448,8 +2448,7 @@ static class Check
         const BindingFlags hidden = BindingFlags.Static | BindingFlags.NonPublic;
         var binding = typeof(TempestRegistration);
         var compiler = binding.Assembly.GetType("MixedCompiler", true);
-        var lower = compiler.GetMethod("Compile", hidden)
-            .CreateDelegate<Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo>>();
+        var lower = MixedLower();
         var native = typeof(Terraria.Gore).GetNestedType("<Flashpoint>", BindingFlags.NonPublic).GetMethod("Tempest_Update", hidden);
         var prepare = compiler.GetMethod("Prepare", hidden).CreateDelegate<Action<MethodInfo>>();
         var target = typeof(Terraria.Gore).GetMethod("Update", hidden | BindingFlags.Instance | BindingFlags.Public);
@@ -2809,11 +2808,17 @@ static class Check
         Console.WriteLine($"Native states preparation {preparation:F3} ms, UpdateBuffs verification {verified:F3} ms, changed chain emission {emitted:F3} ms");
     }
 
+    static Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo> MixedLower()
+    {
+        var compile = typeof(Registrar).Assembly.GetType("MixedCompiler").GetMethod("Compile", BindingFlags.NonPublic | BindingFlags.Static)
+            .CreateDelegate<Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodBase, int, MethodInfo>>();
+        return (body, variant) => compile(body, variant, body.OriginalMethod, 1);
+    }
+
     static void CheckMixedCompiler()
     {
         const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
-        var lower = typeof(Registrar).Assembly.GetType("MixedCompiler").GetMethod("Compile", hidden)
-            .CreateDelegate<Func<MonoMod.Utils.DynamicMethodDefinition, MethodInfo, MethodInfo>>();
+        var lower = MixedLower();
         MethodInfo compile(MonoMod.Utils.DynamicMethodDefinition definition) => lower(definition, null);
         CheckNativeStates(lower);
         CheckLinkedCells(lower);
@@ -3176,6 +3181,53 @@ static class Check
         prepared.Definition.Body.Instructions.Clear();
         using var second = HookPreparation.Clone(method);
         if (second.Definition.Body.Instructions.Count == 0) throw new Exception("Mutable mod hook body shared");
+    }
+
+    static int Twin(int value) => value + 1;
+    static int Twin(int first, int second) => first + second;
+
+    static void CheckHookCompiler()
+    {
+        const BindingFlags hidden = BindingFlags.NonPublic | BindingFlags.Static;
+        var active = typeof(FixedPack).GetField("active", hidden);
+        var previous = active.GetValue(null);
+        var target = typeof(Check).GetMethod(nameof(BatchTarget), hidden);
+        // Both overloads give the same saved identity. The second one lacks an argument.
+        bool broken = true;
+        void Edit(ILContext context) {
+            var cursor = new ILCursor(context);
+            cursor.GotoNext(i => i.OpCode == Mono.Cecil.Cil.OpCodes.Ret);
+            cursor.Emit(Mono.Cecil.Cil.OpCodes.Call, typeof(Check).GetMethod(nameof(Twin), hidden,
+                broken ? new[] { typeof(int), typeof(int) } : new[] { typeof(int) }));
+        }
+        active.SetValue(null, RuntimeHelpers.GetUninitializedObject(active.FieldType));
+        try {
+            StartupCache.Start(Array.Empty<TmodFile>());
+            bool rejected = false;
+            try { new ILHook(target, Edit).Dispose(); }
+            catch (InvalidProgramException) { rejected = true; }
+            if (!rejected) throw new Exception("A new invalid edit did not fail in its install");
+            broken = false;
+            using (new ILHook(target, Edit))
+            using (new Hook(target, (Func<Func<int>, int>)(original => original() * 2))) {
+                if (BatchTarget() != 16) throw new Exception("A waiting hook did not run");
+                StartupCache.Finish();
+                if (BatchTarget() != 16) throw new Exception("Hook changed when its compiler finished");
+            }
+
+            StartupCache.Start(Array.Empty<TmodFile>());
+            broken = true;
+            using (new ILHook(target, Edit)) { // Known, so its failure is found later.
+                broken = false;
+                StartupCache.Finish();
+                if (BatchTarget() != 8) throw new Exception("A failed waiting edit was not repaired");
+            }
+            if (BatchTarget() != 7) throw new Exception("Repaired edit was not undone");
+        }
+        finally {
+            StartupCache.Reset();
+            active.SetValue(null, previous);
+        }
     }
 
     static void CheckHookPreparation()
@@ -3907,6 +3959,7 @@ static class Check
             CheckMixedCompiler();
             CheckWorldEntry();
             CheckHookPreparation();
+            CheckHookCompiler();
             PackChecks.Run();
             CheckOrderedPrograms();
             CheckInitializationProfile();

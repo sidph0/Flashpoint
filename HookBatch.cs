@@ -216,6 +216,15 @@ public static class HookBatch
         Apply(new[] { first, second }, true);
     }
 
+    // A deferred body failed after its install returned. Rebuild the same live
+    // chain with immediate validation, which selects the stock emitter.
+    internal static void Repair(MethodBase target, MethodInfo broken)
+    {
+        var info = DetourManager.GetDetourInfo(target);
+        using var held = info.WithLock();
+        Transaction.Repair(info, broken);
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "ApplyCore")]
     private static extern void ApplyCore(ILHookInfo hook);
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "UndoCore")]
@@ -294,6 +303,15 @@ public static class HookBatch
         {
             State = StateField.GetValue(info);
             root = Root.GetValue(State);
+        }
+
+        internal static void Repair(MethodDetourInfo info, MethodInfo broken)
+        {
+            object state = StateField.GetValue(info);
+            if (!ReferenceEquals(End.GetValue(state), broken)) return; // A later edit replaced it.
+            Rebuild.Invoke(state);
+            Publish.Invoke(state, new object[] { DetourFactory.Default, false }.AsSpan());
+            Clean.Invoke(state);
         }
 
         private static bool Standard(object single) => ReferenceEquals(Factory.GetValue(single), DetourFactory.Default);

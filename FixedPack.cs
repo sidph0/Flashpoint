@@ -18,7 +18,9 @@ public static class FixedPack
     private sealed record Image(string Archive, long Length, string Native, string Factories, string Closure);
     private sealed record Pack(string Engine, Dictionary<string, Image> Images, string Compiler);
     private static readonly string Root = Path.Combine(Path.GetDirectoryName(Assembly.GetEntryAssembly().Location), "FixedPacks");
+    // The launcher adds -nofixed when the pack could not be prepared.
     private static readonly bool Requested = Array.IndexOf(Environment.GetCommandLineArgs(), "-fixed") >= 0 &&
+        Array.IndexOf(Environment.GetCommandLineArgs(), "-nofixed") < 0 &&
         Assembly.GetEntryAssembly() == typeof(Mod).Assembly;
     // Logging hooks run this static constructor before Program.SetSavePath.
     // Reading Main there would freeze its save paths at vanilla Terraria's.

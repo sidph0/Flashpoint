@@ -94,8 +94,8 @@ public static class HookPlan
         var state = CalamityPlan.State(body) ?? TempestRegistration.Select(target, edits) ?? NativeCells.Select(target, edits);
         // For small single edits MonoMod's stock emitter is cheaper than
         // walking the complete control-flow graph and rebuilding tokens.
-        if (edits == 1 && state == null && body.Definition.Body.Instructions.Count < 128) return body.Generate();
-        var compiled = MixedCompiler.Compile(body, state);
+        if (edits == 1 && state == null && body.Definition.Body.Instructions.Count < 128) return Stock(body, target, edits);
+        var compiled = MixedCompiler.Compile(body, state, target, edits);
         if (compiled != null && state != null && (compiled == state || compiled.Name == state.Name)) {
             Interlocked.Increment(ref native);
             FastLoad.Mark($"Native IL state: {target.DeclaringType?.FullName}.{target.Name} ({edits} edits)");
@@ -110,8 +110,11 @@ public static class HookPlan
         }
         if (LoadProfile.Audit)
             FastLoad.Mark($"{(edits == 1 ? "Single" : "Mixed")} IL {(compiled == null ? "fallback" : "compiled")}: {target.DeclaringType?.FullName}.{target.Name} ({edits} edits)");
-        return compiled ?? body.Generate();
+        return compiled ?? Stock(body, target, edits);
     }
+
+    private static MethodInfo Stock(MonoMod.Utils.DynamicMethodDefinition body, MethodBase target, int edits) =>
+        HookCompiler.Edited(body, body.Generate(), target, edits, mixed: false);
 
     internal static void Finish()
     {

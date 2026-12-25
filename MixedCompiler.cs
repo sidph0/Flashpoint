@@ -37,7 +37,7 @@ internal static class MixedCompiler
         expectedBodies.Clear();
     }
 
-    internal static MethodInfo Compile(DynamicMethodDefinition body, MethodInfo variant)
+    internal static MethodInfo Compile(DynamicMethodDefinition body, MethodInfo variant, MethodBase target, int edits)
     {
         if (body.Debug || !DynamicMethodDefinition.IsDynamicILAvailable ||
             MonoMod.Switches.TryGetSwitchValue(MonoMod.Switches.DMDType, out var generator) && generator is string)
@@ -54,8 +54,7 @@ internal static class MixedCompiler
                 else if (Matches(body.Definition, variant, null)) return variant;
             }
             var result = Emit(body);
-            if (result != null) MonoMod.Core.Platforms.PlatformTriple.Current.Compile(result);
-            return result;
+            return result == null ? null : HookCompiler.Edited(body, result, target, edits, mixed: true);
         }
         catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException or
             InvalidProgramException or BadImageFormatException or TypeLoadException or MemberAccessException or

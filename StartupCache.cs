@@ -399,6 +399,8 @@ public sealed class StartupCache
     {
         var cache = Current;
         using var mapped = cache?.snapshot;
+        // A repair rebuilds a live chain, which still needs the current plans.
+        if (cache != null) HookCompiler.Finish(cache);
         Stop(cache);
         if (cache == null) return;
         if (LoadProfile.Audit) LoadProfile.Finish(save: true);

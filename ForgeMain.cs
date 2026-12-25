@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Diagnostics;
@@ -57,6 +58,13 @@ static class ForgeMain
         return names;
     }
 
+    static HashSet<string> ReleaseNames(string path)
+    {
+        using var release = JsonDocument.Parse(File.ReadAllText(path));
+        using var body = JsonDocument.Parse(release.RootElement.GetProperty("body").GetBytesFromBase64());
+        return body.RootElement.GetProperty("mods").EnumerateArray().Select(m => m.GetProperty("name").GetString()).ToHashSet(StringComparer.Ordinal);
+    }
+
     static void Ensure(string[] args)
     {
         string Option(string key) {
@@ -69,13 +77,19 @@ static class ForgeMain
         string mods = Path.GetFullPath(Path.Combine(root, "Mods"));
         string enabled = Enabled(profile);
         // Only the Fargo updater owns this list. Other profiles and ordinary
-        // tML mod selections must not replace a saved server selection.
+        // tML mod selections must not replace a saved server selection. Each
+        // launch rewrites both lists, so compare names instead of timestamps.
         string revision = Path.Combine(root, "TmlSync", "revision.txt");
         string manifest = Path.Combine(AppContext.BaseDirectory, "FixedPacks", "server-" + profile, "pack.json");
         string localList = Path.Combine(mods, "enabled.json");
-        var synced = File.GetLastWriteTimeUtc(revision);
-        bool updated = profile.Equals("Fargo", StringComparison.OrdinalIgnoreCase) && synced > File.GetLastWriteTimeUtc(manifest)
-            && synced >= File.GetLastWriteTimeUtc(localList) && synced >= File.GetLastWriteTimeUtc(enabled);
+        bool updated = false;
+        if (profile.Equals("Fargo", StringComparison.OrdinalIgnoreCase) && File.GetLastWriteTimeUtc(revision) > File.GetLastWriteTimeUtc(manifest)) {
+            var release = ReleaseNames(Path.Combine(root, "TmlSync", "release.json"));
+            string[] local = ReadNames(localList);
+            // The updater keeps this mod enabled although it is not in the release.
+            if (local.Contains("TerrariaUtils")) release.Add("TerrariaUtils");
+            updated = release.SetEquals(local);
+        }
         var names = ReadNames(updated ? localList : enabled);
         bool sync = updated && (!File.Exists(enabled) || !names.ToHashSet(StringComparer.Ordinal).SetEquals(ReadNames(enabled)));
         if (!sync && FixedPack.IsCurrent(profile, mods, names)) return;

@@ -129,7 +129,7 @@ internal sealed class TempestPlan
             op.Operand = replacement;
         }
         var method = edited.Generate();
-        MonoMod.Core.Platforms.PlatformTriple.Current.Compile(method);
+        HookCompiler.CompileNow(method);
         return new Variant(helper, method, sites);
     }
 
@@ -142,7 +142,7 @@ internal sealed class TempestPlan
         try {
             source = new DynamicMethodDefinition(target);
             var body = source.Generate();
-            MonoMod.Core.Platforms.PlatformTriple.Current.Compile(body);
+            HookCompiler.CompileNow(body);
             copy = new DynamicMethodDefinition(source);
             Variant edited = null;
             try { edited = Compile(source, helper, predicate != null); }
